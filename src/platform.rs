@@ -152,8 +152,7 @@ fn screen_index(pointer: (f64, f64), frames: &[(f64, f64, f64, f64)]) -> Option<
                 let dy = (b - py).max(py - (b + h)).max(0.0);
                 dx * dx + dy * dy
             };
-            (0..frames.len())
-                .min_by(|&i, &j| distance(&frames[i]).total_cmp(&distance(&frames[j])))
+            (0..frames.len()).min_by(|&i, &j| distance(&frames[i]).total_cmp(&distance(&frames[j])))
         })
 }
 
