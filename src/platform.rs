@@ -33,38 +33,39 @@ mod imp {
         if let Some(app) = app() {
             // AppKit coordinates are in points with a bottom-left origin, even on
             // displays positioned to the left or above the primary display.
-            if let (Some(mtm), Some(window)) =
-                (MainThreadMarker::new(), app.windows().firstObject())
-            {
+            let window = app
+                .windows()
+                .iter()
+                .find(|window| window.canBecomeMainWindow());
+            if let (Some(mtm), Some(window)) = (MainThreadMarker::new(), window) {
                 let pointer = NSEvent::mouseLocation();
-                let screens = NSScreen::screens(mtm);
-                for screen in screens.iter() {
-                    let frame = screen.frame();
-                    if pointer.x >= frame.origin.x
-                        && pointer.x < frame.origin.x + frame.size.width
-                        && pointer.y >= frame.origin.y
-                        && pointer.y < frame.origin.y + frame.size.height
-                    {
-                        let visible = screen.visibleFrame();
-                        let size = window.frame().size;
-                        let (x, y) = super::position(
-                            (pointer.x, pointer.y),
-                            (size.width, size.height),
-                            (
-                                visible.origin.x,
-                                visible.origin.y,
-                                visible.size.width,
-                                visible.size.height,
-                            ),
-                        );
-                        window.setCollectionBehavior(
-                            (window.collectionBehavior()
-                                & !NSWindowCollectionBehavior::CanJoinAllSpaces)
-                                | NSWindowCollectionBehavior::MoveToActiveSpace,
-                        );
-                        window.setFrameOrigin(NSPoint::new(x, y));
-                        break;
-                    }
+                let screens: Vec<_> = NSScreen::screens(mtm).iter().collect();
+                let frames: Vec<_> = screens
+                    .iter()
+                    .map(|screen| {
+                        let f = screen.frame();
+                        (f.origin.x, f.origin.y, f.size.width, f.size.height)
+                    })
+                    .collect();
+                if let Some(index) = super::screen_index((pointer.x, pointer.y), &frames) {
+                    let visible = screens[index].visibleFrame();
+                    let size = window.frame().size;
+                    let (x, y) = super::position(
+                        (pointer.x, pointer.y),
+                        (size.width, size.height),
+                        (
+                            visible.origin.x,
+                            visible.origin.y,
+                            visible.size.width,
+                            visible.size.height,
+                        ),
+                    );
+                    window.setCollectionBehavior(
+                        (window.collectionBehavior()
+                            & !NSWindowCollectionBehavior::CanJoinAllSpaces)
+                            | NSWindowCollectionBehavior::MoveToActiveSpace,
+                    );
+                    window.setFrameOrigin(NSPoint::new(x, y));
                 }
             }
             app.unhide(None);
@@ -138,6 +139,24 @@ pub fn show_window_from_any_thread(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+// Same edges as NSMouseInRect on an unflipped view: the top row reports y == maxY.
+// When no screen contains the pointer, use the nearest one.
+fn screen_index(pointer: (f64, f64), frames: &[(f64, f64, f64, f64)]) -> Option<usize> {
+    let (px, py) = pointer;
+    frames
+        .iter()
+        .position(|&(l, b, w, h)| px >= l && px < l + w && py > b && py <= b + h)
+        .or_else(|| {
+            let distance = |&(l, b, w, h): &(f64, f64, f64, f64)| {
+                let dx = (l - px).max(px - (l + w)).max(0.0);
+                let dy = (b - py).max(py - (b + h)).max(0.0);
+                dx * dx + dy * dy
+            };
+            (0..frames.len())
+                .min_by(|&i, &j| distance(&frames[i]).total_cmp(&distance(&frames[j])))
+        })
+}
+
 // Prefer below the pointer, then above it. The pointer is only a proxy for the
 // insertion point; without accessibility data it cannot identify the text field.
 fn position(pointer: (f64, f64), size: (f64, f64), visible: (f64, f64, f64, f64)) -> (f64, f64) {
@@ -154,7 +173,21 @@ fn position(pointer: (f64, f64), size: (f64, f64), visible: (f64, f64, f64, f64)
 
 #[cfg(test)]
 mod placement_tests {
-    use super::position;
+    use super::{position, screen_index};
+
+    #[test]
+    fn picks_screen_with_cocoa_mouse_edges_or_nearest() {
+        let main = (0.0, 0.0, 1440.0, 900.0);
+        let above = (0.0, 900.0, 1920.0, 1080.0);
+        let frames = [main, above];
+        assert_eq!(screen_index((100.0, 900.0), &[main]), Some(0));
+        assert_eq!(screen_index((100.0, 900.0), &frames), Some(0));
+        assert_eq!(screen_index((100.0, 900.5), &frames), Some(1));
+        assert_eq!(screen_index((100.0, 1980.0), &frames), Some(1));
+        assert_eq!(screen_index((1700.0, 500.0), &frames), Some(0));
+        assert_eq!(screen_index((100.0, 100.0), &[]), None);
+    }
+
     #[test]
     fn chooses_below_then_above_and_clamps_to_visible_frame() {
         assert_eq!(
