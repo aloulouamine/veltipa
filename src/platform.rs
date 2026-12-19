@@ -10,8 +10,9 @@ use eframe::egui;
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::{sel, MainThreadMarker};
-    use objc2_app_kit::NSApplication;
+    use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSWindowCollectionBehavior};
     use objc2_foundation::NSObjectNSThreadPerformAdditions;
+    use objc2_foundation::NSPoint;
 
     /// L'application AppKit ; `None` hors du thread principal (AppKit l'interdit).
     fn app() -> Option<objc2::rc::Retained<NSApplication>> {
@@ -30,6 +31,43 @@ mod imp {
 
     pub fn show() {
         if let Some(app) = app() {
+            // AppKit coordinates are in points with a bottom-left origin, even on
+            // displays positioned to the left or above the primary display.
+            let window = app
+                .windows()
+                .iter()
+                .find(|window| window.canBecomeMainWindow());
+            if let (Some(mtm), Some(window)) = (MainThreadMarker::new(), window) {
+                let pointer = NSEvent::mouseLocation();
+                let screens: Vec<_> = NSScreen::screens(mtm).iter().collect();
+                let frames: Vec<_> = screens
+                    .iter()
+                    .map(|screen| {
+                        let f = screen.frame();
+                        (f.origin.x, f.origin.y, f.size.width, f.size.height)
+                    })
+                    .collect();
+                if let Some(index) = super::screen_index((pointer.x, pointer.y), &frames) {
+                    let visible = screens[index].visibleFrame();
+                    let size = window.frame().size;
+                    let (x, y) = super::position(
+                        (pointer.x, pointer.y),
+                        (size.width, size.height),
+                        (
+                            visible.origin.x,
+                            visible.origin.y,
+                            visible.size.width,
+                            visible.size.height,
+                        ),
+                    );
+                    window.setCollectionBehavior(
+                        (window.collectionBehavior()
+                            & !NSWindowCollectionBehavior::CanJoinAllSpaces)
+                            | NSWindowCollectionBehavior::MoveToActiveSpace,
+                    );
+                    window.setFrameOrigin(NSPoint::new(x, y));
+                }
+            }
             app.unhide(None);
             // Seule façon de passer devant l'app active avant macOS 14.
             #[allow(deprecated)]
@@ -99,4 +137,69 @@ pub fn show_window_from_any_thread(ctx: &egui::Context) {
 
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
+}
+
+// Same edges as NSMouseInRect on an unflipped view: the top row reports y == maxY.
+// When no screen contains the pointer, use the nearest one.
+fn screen_index(pointer: (f64, f64), frames: &[(f64, f64, f64, f64)]) -> Option<usize> {
+    let (px, py) = pointer;
+    frames
+        .iter()
+        .position(|&(l, b, w, h)| px >= l && px < l + w && py > b && py <= b + h)
+        .or_else(|| {
+            let distance = |&(l, b, w, h): &(f64, f64, f64, f64)| {
+                let dx = (l - px).max(px - (l + w)).max(0.0);
+                let dy = (b - py).max(py - (b + h)).max(0.0);
+                dx * dx + dy * dy
+            };
+            (0..frames.len()).min_by(|&i, &j| distance(&frames[i]).total_cmp(&distance(&frames[j])))
+        })
+}
+
+// Prefer below the pointer, then above it. The pointer is only a proxy for the
+// insertion point; without accessibility data it cannot identify the text field.
+fn position(pointer: (f64, f64), size: (f64, f64), visible: (f64, f64, f64, f64)) -> (f64, f64) {
+    let (left, bottom, width, height) = visible;
+    let x = (pointer.0 + 16.0).clamp(left, (left + width - size.0).max(left));
+    let below = pointer.1 - 16.0 - size.1;
+    let y = if below >= bottom {
+        below
+    } else {
+        pointer.1 + 16.0
+    };
+    (x, y.clamp(bottom, (bottom + height - size.1).max(bottom)))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{position, screen_index};
+
+    #[test]
+    fn picks_screen_with_cocoa_mouse_edges_or_nearest() {
+        let main = (0.0, 0.0, 1440.0, 900.0);
+        let above = (0.0, 900.0, 1920.0, 1080.0);
+        let frames = [main, above];
+        assert_eq!(screen_index((100.0, 900.0), &[main]), Some(0));
+        assert_eq!(screen_index((100.0, 900.0), &frames), Some(0));
+        assert_eq!(screen_index((100.0, 900.5), &frames), Some(1));
+        assert_eq!(screen_index((100.0, 1980.0), &frames), Some(1));
+        assert_eq!(screen_index((1700.0, 500.0), &frames), Some(0));
+        assert_eq!(screen_index((100.0, 100.0), &[]), None);
+    }
+
+    #[test]
+    fn chooses_below_then_above_and_clamps_to_visible_frame() {
+        assert_eq!(
+            position((200.0, 500.0), (200.0, 150.0), (0.0, 0.0, 800.0, 600.0)),
+            (216.0, 334.0)
+        );
+        assert_eq!(
+            position((-10.0, 30.0), (200.0, 150.0), (-800.0, 0.0, 800.0, 600.0)),
+            (-200.0, 46.0)
+        );
+        assert_eq!(
+            position((10.0, 10.0), (1000.0, 900.0), (0.0, 0.0, 800.0, 600.0)),
+            (0.0, 0.0)
+        );
+    }
 }
