@@ -10,8 +10,9 @@ use eframe::egui;
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::{sel, MainThreadMarker};
-    use objc2_app_kit::NSApplication;
+    use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSWindowCollectionBehavior};
     use objc2_foundation::NSObjectNSThreadPerformAdditions;
+    use objc2_foundation::NSPoint;
 
     /// L'application AppKit ; `None` hors du thread principal (AppKit l'interdit).
     fn app() -> Option<objc2::rc::Retained<NSApplication>> {
@@ -30,6 +31,42 @@ mod imp {
 
     pub fn show() {
         if let Some(app) = app() {
+            // AppKit coordinates are in points with a bottom-left origin, even on
+            // displays positioned to the left or above the primary display.
+            if let (Some(mtm), Some(window)) =
+                (MainThreadMarker::new(), app.windows().firstObject())
+            {
+                let pointer = NSEvent::mouseLocation();
+                let screens = NSScreen::screens(mtm);
+                for screen in screens.iter() {
+                    let frame = screen.frame();
+                    if pointer.x >= frame.origin.x
+                        && pointer.x < frame.origin.x + frame.size.width
+                        && pointer.y >= frame.origin.y
+                        && pointer.y < frame.origin.y + frame.size.height
+                    {
+                        let visible = screen.visibleFrame();
+                        let size = window.frame().size;
+                        let (x, y) = super::position(
+                            (pointer.x, pointer.y),
+                            (size.width, size.height),
+                            (
+                                visible.origin.x,
+                                visible.origin.y,
+                                visible.size.width,
+                                visible.size.height,
+                            ),
+                        );
+                        window.setCollectionBehavior(
+                            (window.collectionBehavior()
+                                & !NSWindowCollectionBehavior::CanJoinAllSpaces)
+                                | NSWindowCollectionBehavior::MoveToActiveSpace,
+                        );
+                        window.setFrameOrigin(NSPoint::new(x, y));
+                        break;
+                    }
+                }
+            }
             app.unhide(None);
             // Seule façon de passer devant l'app active avant macOS 14.
             #[allow(deprecated)]
@@ -99,4 +136,38 @@ pub fn show_window_from_any_thread(ctx: &egui::Context) {
 
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
+}
+
+// Prefer below the pointer, then above it. The pointer is only a proxy for the
+// insertion point; without accessibility data it cannot identify the text field.
+fn position(pointer: (f64, f64), size: (f64, f64), visible: (f64, f64, f64, f64)) -> (f64, f64) {
+    let (left, bottom, width, height) = visible;
+    let x = (pointer.0 + 16.0).clamp(left, (left + width - size.0).max(left));
+    let below = pointer.1 - 16.0 - size.1;
+    let y = if below >= bottom {
+        below
+    } else {
+        pointer.1 + 16.0
+    };
+    (x, y.clamp(bottom, (bottom + height - size.1).max(bottom)))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::position;
+    #[test]
+    fn chooses_below_then_above_and_clamps_to_visible_frame() {
+        assert_eq!(
+            position((200.0, 500.0), (200.0, 150.0), (0.0, 0.0, 800.0, 600.0)),
+            (216.0, 334.0)
+        );
+        assert_eq!(
+            position((-10.0, 30.0), (200.0, 150.0), (-800.0, 0.0, 800.0, 600.0)),
+            (-200.0, 46.0)
+        );
+        assert_eq!(
+            position((10.0, 10.0), (1000.0, 900.0), (0.0, 0.0, 800.0, 600.0)),
+            (0.0, 0.0)
+        );
+    }
 }
