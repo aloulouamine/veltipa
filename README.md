@@ -70,7 +70,7 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 
 | Touches | Action |
 | --- | --- |
-| **⌘⇧Z** | Ouvrir l'historique, ou le masquer s'il est au premier plan (fonctionne en AZERTY, QWERTZ…) |
+| **⌘⇧Z** | Ouvrir l'historique près du pointeur, sur l'écran et le bureau actifs, ou le masquer s'il est au premier plan (fonctionne en AZERTY, QWERTZ…) |
 | **↑ / ↓** | Se déplacer dans la liste |
 | **Entrée** ou clic | Coller l'élément dans l'app d'origine |
 | **⌘⌫** | Supprimer l'élément sélectionné |
@@ -168,7 +168,7 @@ Les images de ce README sont composées à partir de ces captures : `python3 ci/
 | `src/hotkey.rs` | Raccourci global ⌘⇧Z |
 | `src/keyboard.rs` | Trouve la touche « Z » selon la disposition (AZERTY, QWERTZ…) |
 | `src/tray.rs` | Icône et menu de la barre des menus |
-| `src/platform.rs` | Afficher/masquer via `NSApplication` sur macOS |
+| `src/platform.rs` | Afficher/masquer via `NSApplication` sur macOS, placement près du pointeur |
 
 </details>
 
