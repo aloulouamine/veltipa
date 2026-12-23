@@ -9,20 +9,50 @@ use eframe::egui;
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use objc2::{sel, MainThreadMarker};
+    use objc2::rc::Retained;
+    use objc2::MainThreadMarker;
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSEvent, NSScreen, NSWindowCollectionBehavior,
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSScreen, NSWindow,
+        NSWindowCollectionBehavior,
     };
-    use objc2_foundation::NSObjectNSThreadPerformAdditions;
     use objc2_foundation::NSPoint;
+    use std::ffi::c_void;
+
+    // libdispatch, toujours liée via libSystem.
+    extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
 
     /// L'application AppKit ; `None` hors du thread principal (AppKit l'interdit).
-    fn app() -> Option<objc2::rc::Retained<NSApplication>> {
+    fn app() -> Option<Retained<NSApplication>> {
         let mtm = MainThreadMarker::new();
         if mtm.is_none() {
             log::warn!("fenêtre : appel hors du thread principal ignoré");
         }
         mtm.map(NSApplication::sharedApplication)
+    }
+
+    /// La fenêtre de l'historique (celle de l'icône de la barre des menus est écartée).
+    fn main_window(app: &NSApplication) -> Option<Retained<NSWindow>> {
+        app.windows()
+            .iter()
+            .find(|window| window.canBecomeMainWindow())
+    }
+
+    /// Démasque l'app, sort la fenêtre du Dock si elle y est réduite, et passe devant.
+    fn bring_to_front(app: &NSApplication) {
+        app.unhide(None);
+        if let Some(window) = main_window(app).filter(|window| window.isMiniaturized()) {
+            window.deminiaturize(None);
+        }
+        // Seule façon de passer devant l'app active avant macOS 14.
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
     }
 
     pub fn hide() {
@@ -35,11 +65,7 @@ mod imp {
         if let Some(app) = app() {
             // AppKit coordinates are in points with a bottom-left origin, even on
             // displays positioned to the left or above the primary display.
-            let window = app
-                .windows()
-                .iter()
-                .find(|window| window.canBecomeMainWindow());
-            if let (Some(mtm), Some(window)) = (MainThreadMarker::new(), window) {
+            if let (Some(mtm), Some(window)) = (MainThreadMarker::new(), main_window(&app)) {
                 let pointer = NSEvent::mouseLocation();
                 let screens: Vec<_> = NSScreen::screens(mtm).iter().collect();
                 let frames: Vec<_> = screens
@@ -70,23 +96,25 @@ mod imp {
                     window.setFrameOrigin(NSPoint::new(x, y));
                 }
             }
-            app.unhide(None);
-            // Seule façon de passer devant l'app active avant macOS 14.
-            #[allow(deprecated)]
-            app.activateIgnoringOtherApps(true);
+            bring_to_front(&app);
         }
     }
 
     /// Réaffiche l'app depuis n'importe quel thread (AppKit exige le thread principal).
-    pub fn unhide_from_any_thread() {
-        // `sharedApplication` sans marqueur de thread principal : l'objet est seulement
-        // utilisé pour programmer `unhide:` sur le thread principal.
-        let app: objc2::rc::Retained<NSApplication> =
-            unsafe { objc2::msg_send![objc2::class!(NSApplication), sharedApplication] };
-        // SAFETY : `unhide:` prend un objet facultatif (nil) et sera exécuté sur le
-        // thread principal par AppKit.
+    pub fn bring_to_front_from_any_thread() {
+        extern "C" fn work(_: *mut c_void) {
+            if let Some(app) = app() {
+                bring_to_front(&app);
+            }
+        }
+        // SAFETY : `work` n'utilise pas son contexte (nul) et la file principale,
+        // qui vit autant que le processus, l'exécute sur le thread principal.
         unsafe {
-            app.performSelectorOnMainThread_withObject_waitUntilDone(sel!(unhide:), None, false);
+            dispatch_async_f(
+                std::ptr::addr_of!(_dispatch_main_q),
+                std::ptr::null_mut(),
+                work,
+            );
         }
     }
 
@@ -108,9 +136,13 @@ mod imp {
         changed
     }
 
-    /// Vrai si l'application est au premier plan et non masquée.
+    /// Vrai si l'application est au premier plan, ni masquée ni réduite dans le Dock.
     pub fn is_frontmost() -> bool {
-        app().is_some_and(|app| app.isActive() && !app.isHidden())
+        app().is_some_and(|app| {
+            app.isActive()
+                && !app.isHidden()
+                && !main_window(&app).is_some_and(|window| window.isMiniaturized())
+        })
     }
 }
 
@@ -148,7 +180,7 @@ pub fn apply_dock_icon(ctx: &egui::Context, setting: bool, tray_available: bool)
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            imp::unhide_from_any_thread();
+            imp::bring_to_front_from_any_thread();
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         });
@@ -190,11 +222,11 @@ pub fn toggle_window(ctx: &egui::Context) {
 }
 
 /// Comme `show_window`, mais utilisable hors du thread principal (ex. socket
-/// d'instance unique). Le passage au premier plan est fait par egui (Focus).
+/// d'instance unique), sans déplacer la fenêtre.
 pub fn show_window_from_any_thread(ctx: &egui::Context) {
     crate::paste::remember_frontmost();
     #[cfg(target_os = "macos")]
-    imp::unhide_from_any_thread();
+    imp::bring_to_front_from_any_thread();
     #[cfg(not(target_os = "macos"))]
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
 
