@@ -83,7 +83,7 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 <img src="docs/screenshots/reglages.png" alt="Panneau Réglages : onglets Général et Limites" width="820">
 </div>
 
-- **Général** : langue, collage automatique, enregistrement des images, ouverture au démarrage, enregistrement et détection des mots de passe.
+- **Général** : langue, collage automatique, enregistrement des images, ouverture au démarrage, icône du Dock, enregistrement et détection des mots de passe. **Masquer l'icône du Dock** (désactivé par défaut) retire Veltipa du Dock et de ⌘Tab : l'historique s'ouvre avec **⌘⇧Z** ou l'icône de la barre des menus, dont le menu permet aussi de quitter.
 - **Limites** : nombre d'éléments (500 par défaut), d'images (50), taille d'un texte (1 000 Ko), taille totale (200 Mo), taille d'une image (50 Mpx), durée de conservation (illimitée par défaut). **Appliquer** indique d'abord combien d'éléments seront supprimés ; **Valeurs par défaut** restaure les réglages d'origine.
 - **Pause**, en bas de la fenêtre, arrête l'enregistrement le temps d'une copie sensible.
 
@@ -122,7 +122,7 @@ Les fichiers copiés depuis le Finder sont gardés par leur emplacement, pas cop
 - [ ] Épingler des favoris
 - [ ] Coller en texte brut
 - [ ] Raccourci global configurable
-- [ ] Mode barre des menus seule (sans icône dans le Dock)
+- [x] Mode barre des menus seule (sans icône dans le Dock)
 
 ## Développement
 

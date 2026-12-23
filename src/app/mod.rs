@@ -12,7 +12,7 @@ pub(crate) use widgets::RTL_FAMILY;
 
 use crate::history::{self, History};
 use crate::logging::LockExt;
-use crate::settings::{self, Settings};
+use crate::settings::Settings;
 use crate::theme::{self, Palette};
 use crate::{clipboard, hotkey, i18n, login_item, paste, platform, tray};
 use eframe::egui::{self, Align2, Color32, FontId, Frame, Margin, RichText, Sense, Stroke, Ui};
@@ -65,10 +65,13 @@ pub struct CopyApp {
 }
 
 impl CopyApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, history: Arc<Mutex<History>>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        history: Arc<Mutex<History>>,
+        settings: Settings,
+    ) -> Self {
         paste::init();
 
-        let settings = Settings::load(&settings::default_path());
         log::info!("réglages : {settings:?}");
         // Langue : réglage (« auto » = celle de macOS) ; VELTIPA_LANG la force (captures CI).
         let lang = std::env::var("VELTIPA_LANG")
@@ -92,6 +95,7 @@ impl CopyApp {
                 None
             }
         };
+        platform::apply_dock_icon(&cc.egui_ctx, settings.hide_dock_icon, tray.is_some());
 
         let mut toast = None;
         let hotkey = match hotkey::register(&cc.egui_ctx) {

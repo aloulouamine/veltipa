@@ -8,7 +8,7 @@ use crate::history;
 use crate::logging::LockExt;
 use crate::settings;
 use crate::theme::Palette;
-use crate::{i18n, login_item, paste, storage};
+use crate::{i18n, login_item, paste, platform, storage};
 use eframe::egui::{self, Color32, Stroke, Ui};
 use std::sync::atomic::Ordering;
 
@@ -56,10 +56,12 @@ impl CopyApp {
     /// Onglet « Limites » : on modifie un brouillon, appliqué sur demande
     /// (réduire une limite supprime des éléments).
     fn limits_ui(&mut self, ui: &mut Ui, p: &Palette) -> bool {
-        let mut draft = self
-            .limits_draft
-            .take()
-            .unwrap_or_else(|| self.settings.clone());
+        // Le brouillon ne porte que sur les limites : « Appliquer » ne doit pas annuler
+        // un réglage de l'onglet « Général » modifié entre-temps.
+        let mut draft = match self.limits_draft.take() {
+            Some(draft) => self.settings.with_limits_of(&draft),
+            None => self.settings.clone(),
+        };
         let row = |ui: &mut Ui, label: &str, help: &str, add: &mut dyn FnMut(&mut Ui)| {
             hstack(ui, |ui| {
                 ui.label(wt(label, 12.5, p.text));
@@ -289,6 +291,33 @@ impl CopyApp {
                 t!("general.open_at_login_help")
             } else {
                 t!("general.open_at_login_unavailable")
+            },
+            p,
+        );
+        ui.add_space(8.0);
+
+        // Sans icône dans la barre des menus, celle du Dock est la seule : elle reste.
+        let tray_available = self.tray.is_some();
+        let mut hide_dock = self.settings.hide_dock_icon && tray_available;
+        let resp = ui
+            .add_enabled_ui(tray_available, |ui| {
+                hstack(ui, |ui| {
+                    toggle(ui, &mut hide_dock, t!("general.hide_dock_icon"), p)
+                })
+                .inner
+            })
+            .inner;
+        if tray_available && resp.changed() {
+            changed = true;
+            self.settings.hide_dock_icon = hide_dock;
+            platform::apply_dock_icon(ui.ctx(), hide_dock, tray_available);
+        }
+        caption(
+            ui,
+            if tray_available {
+                t!("general.hide_dock_icon_help")
+            } else {
+                t!("general.hide_dock_icon_unavailable")
             },
             p,
         );

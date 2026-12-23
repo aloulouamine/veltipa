@@ -10,7 +10,9 @@ use eframe::egui;
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::{sel, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSWindowCollectionBehavior};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSScreen, NSWindowCollectionBehavior,
+    };
     use objc2_foundation::NSObjectNSThreadPerformAdditions;
     use objc2_foundation::NSPoint;
 
@@ -88,10 +90,71 @@ mod imp {
         }
     }
 
+    /// Icône du Dock et présence dans ⌘Tab. Vrai si la règle d'activation a changé.
+    pub fn set_dock_icon_hidden(hidden: bool) -> bool {
+        let Some(app) = app() else { return false };
+        let policy = if hidden {
+            NSApplicationActivationPolicy::Accessory
+        } else {
+            NSApplicationActivationPolicy::Regular
+        };
+        if app.activationPolicy() == policy {
+            return false;
+        }
+        let changed = app.setActivationPolicy(policy);
+        if !changed {
+            log::warn!("icône du Dock : changement refusé par macOS");
+        }
+        changed
+    }
+
     /// Vrai si l'application est au premier plan et non masquée.
     pub fn is_frontmost() -> bool {
         app().is_some_and(|app| app.isActive() && !app.isHidden())
     }
+}
+
+/// L'icône du Dock n'est masquée que si celle de la barre des menus existe :
+/// l'app ne doit jamais se retrouver sans icône visible.
+fn dock_icon_hidden(setting: bool, tray_available: bool) -> bool {
+    setting && tray_available
+}
+
+/// Règle d'activation au lancement, avant que l'icône de la barre des menus existe :
+/// winit l'applique avant de créer la fenêtre, ce qui évite d'afficher puis de
+/// retirer l'icône du Dock. `apply_dock_icon` la corrige si l'icône de la barre échoue.
+pub fn launch_hook(hide_dock_icon: bool) -> Option<eframe::EventLoopBuilderHook> {
+    #[cfg(target_os = "macos")]
+    if hide_dock_icon {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        return Some(Box::new(|builder| {
+            builder.with_activation_policy(ActivationPolicy::Accessory);
+        }));
+    }
+    let _ = hide_dock_icon;
+    None
+}
+
+/// Affiche ou retire l'icône du Dock, sans redémarrage. Changer la règle d'activation
+/// peut faire perdre le premier plan à la fenêtre : on le lui rend aussitôt, puis une
+/// seconde fois, car macOS peut désactiver l'app après coup.
+pub fn apply_dock_icon(ctx: &egui::Context, setting: bool, tray_available: bool) {
+    let hidden = dock_icon_hidden(setting, tray_available);
+    #[cfg(target_os = "macos")]
+    if imp::set_dock_icon_hidden(hidden) {
+        log::info!("icône du Dock masquée : {hidden}");
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            imp::unhide_from_any_thread();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (ctx, hidden);
 }
 
 pub fn hide_window(ctx: &egui::Context) {
@@ -168,6 +231,19 @@ fn position(pointer: (f64, f64), size: (f64, f64), visible: (f64, f64, f64, f64)
         pointer.1 + 16.0
     };
     (x, y.clamp(bottom, (bottom + height - size.1).max(bottom)))
+}
+
+#[cfg(test)]
+mod dock_tests {
+    use super::dock_icon_hidden;
+
+    #[test]
+    fn dock_icon_is_hidden_only_when_the_menu_bar_icon_exists() {
+        assert!(dock_icon_hidden(true, true));
+        assert!(!dock_icon_hidden(true, false), "jamais sans icône visible");
+        assert!(!dock_icon_hidden(false, true));
+        assert!(!dock_icon_hidden(false, false));
+    }
 }
 
 #[cfg(test)]

@@ -1018,34 +1018,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
-name = "veltipa"
-version = "0.4.1"
-dependencies = [
- "aes-gcm 0.11.1",
- "arboard",
- "base64 0.23.1",
- "directories",
- "eframe",
- "global-hotkey",
- "hmac",
- "image",
- "log",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-service-management",
- "security-framework",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tray-icon",
- "turso",
- "unicode-bidi",
- "unicode-normalization",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5714,6 +5686,35 @@ dependencies = [
  "hashbrown 0.17.1",
  "png",
  "vello_common",
+]
+
+[[package]]
+name = "veltipa"
+version = "0.4.1"
+dependencies = [
+ "aes-gcm 0.11.1",
+ "arboard",
+ "base64 0.23.1",
+ "directories",
+ "eframe",
+ "global-hotkey",
+ "hmac",
+ "image",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-service-management",
+ "security-framework",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tray-icon",
+ "turso",
+ "unicode-bidi",
+ "unicode-normalization",
+ "winit",
 ]
 
 [[package]]
