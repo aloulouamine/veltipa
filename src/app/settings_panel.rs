@@ -13,13 +13,17 @@ use eframe::egui::{self, Color32, Stroke, Ui};
 use std::sync::atomic::Ordering;
 
 impl CopyApp {
-    /// Contenu du panneau « Réglages » (aligné à droite en arabe).
-    pub(super) fn settings_ui(&mut self, ui: &mut Ui, p: &Palette) {
+    /// Contenu du panneau « Réglages » (aligné à droite en arabe), haut de `max_height`
+    /// au plus : les onglets restent en place, le reste défile au besoin.
+    pub(super) fn settings_ui(&mut self, ui: &mut Ui, p: &Palette, max_height: f32) {
         ui.set_width(330.0);
-        ui.with_layout(column(), |ui| self.settings_body(ui, p));
+        // Sinon egui s'en tient à la hauteur précédente : le panneau ne regrandirait pas.
+        ui.set_max_height(max_height);
+        ui.with_layout(column(), |ui| self.settings_body(ui, p, max_height));
     }
 
-    fn settings_body(&mut self, ui: &mut Ui, p: &Palette) {
+    fn settings_body(&mut self, ui: &mut Ui, p: &Palette, max_height: f32) {
+        let top = ui.cursor().top();
         ui.spacing_mut().item_spacing.y = 4.0;
         hstack(ui, |ui| {
             ui.label(wt(t!("settings.title"), 13.5, p.text));
@@ -44,10 +48,18 @@ impl CopyApp {
             });
         });
         ui.add_space(6.0);
-        let changed = match self.settings_tab {
-            SettingsTab::General => self.general_settings_ui(ui, p),
-            SettingsTab::Limits => self.limits_ui(ui, p),
-        };
+        let changed = egui::ScrollArea::vertical()
+            .id_salt(self.settings_tab as u8)
+            .auto_shrink([false, true])
+            .max_height(max_height - (ui.cursor().top() - top))
+            .show(ui, |ui| {
+                ui.with_layout(column(), |ui| match self.settings_tab {
+                    SettingsTab::General => self.general_settings_ui(ui, p),
+                    SettingsTab::Limits => self.limits_ui(ui, p),
+                })
+                .inner
+            })
+            .inner;
         if changed {
             self.settings.save(&settings::default_path());
         }
@@ -443,5 +455,103 @@ fn unit_suffix(unit: &str) -> String {
 fn unit_label(ui: &mut Ui, unit: &str, color: Color32) {
     if i18n::is_rtl() {
         ui.label(wt(unit.trim(), 12.5, color));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::TITLEBAR_HEIGHT;
+    use super::*;
+    use crate::{clipboard, theme};
+    use eframe::egui::{epaint::ClippedShape, Event, Pos2, Rect, Shape};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    fn app() -> CopyApp {
+        CopyApp {
+            history: Arc::new(Mutex::new(history::History::default())),
+            shared: clipboard::Shared::new(false, false, false),
+            clipboard: None,
+            query: String::new(),
+            selected: 0,
+            scroll_to_selected: false,
+            settings: settings::Settings::default(),
+            thumbs: Default::default(),
+            confirm_clear: false,
+            open_settings_on_start: false,
+            settings_popup: Default::default(),
+            settings_tab: SettingsTab::General,
+            limits_draft: None,
+            last_expire: Instant::now(),
+            login_status: login_item::Status::Unavailable,
+            toast: None,
+            cache: None,
+            all_rows: None,
+            tray: None,
+            _hotkey: None,
+        }
+    }
+
+    /// Partie visible d'un texte affiché à l'écran.
+    fn find_text(shapes: &[ClippedShape], wanted: &str) -> Option<Rect> {
+        shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == wanted => {
+                Some(t.visual_bounding_rect().intersect(s.clip_rect))
+            }
+            _ => None,
+        })
+    }
+
+    fn click(pos: Pos2) -> Vec<Event> {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    /// macOS garde pour lui les clics sur la barre de titre : les onglets doivent rester
+    /// en dessous, à la taille par défaut de la fenêtre comme à sa taille minimale.
+    #[test]
+    fn tabs_stay_clickable_below_the_title_bar() {
+        for size in [egui::vec2(540.0, 640.0), egui::vec2(380.0, 360.0)] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx, i18n::current());
+            let mut app = app();
+            let frame = |events: Vec<Event>, app: &mut CopyApp| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let p = theme::palette_ctx(ui.ctx());
+                    app.footer_ui(ui, &p, 0);
+                });
+                out.textures_delta.clear();
+                out.shapes
+            };
+            // Quelques images après chaque clic (animations, mise en page).
+            let settle = |events: Vec<Event>, app: &mut CopyApp| {
+                frame(events, app);
+                (0..4).map(|_| frame(vec![], app)).last().unwrap()
+            };
+
+            let shapes = settle(vec![], &mut app);
+            let button = find_text(&shapes, t!("footer.settings")).expect("bouton Réglages");
+            let shapes = settle(click(button.center()), &mut app);
+            let tab = find_text(&shapes, t!("settings.tab_limits")).expect("onglet Limites");
+            assert!(
+                tab.is_positive() && tab.top() >= TITLEBAR_HEIGHT + 4.0,
+                "fenêtre {size:?} : onglet sous la barre de titre ({tab:?})"
+            );
+            settle(click(tab.center()), &mut app);
+            assert!(
+                app.settings_tab == SettingsTab::Limits,
+                "fenêtre {size:?} : le clic ouvre l'onglet"
+            );
+        }
     }
 }

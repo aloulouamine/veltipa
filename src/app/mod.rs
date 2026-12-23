@@ -601,6 +601,11 @@ impl CopyApp {
         } else {
             egui::RectAlign::TOP_END
         };
+        // Le panneau s'ouvre au-dessus du bouton et s'arrête sous la barre de titre, où
+        // macOS garde les clics pour lui.
+        let max_height = button.rect.top()
+            - (TITLEBAR_HEIGHT + 8.0)
+            - Frame::popup(ui.style()).total_margin().sum().y;
         let mut state = std::mem::take(&mut self.settings_popup);
         widgets::anchored_popup(
             ui,
@@ -608,7 +613,7 @@ impl CopyApp {
             egui::Id::unique(SETTINGS_POPUP),
             align,
             &mut state,
-            |ui| self.settings_ui(ui, p),
+            |ui| self.settings_ui(ui, p, max_height),
         );
         self.settings_popup = state;
     }
