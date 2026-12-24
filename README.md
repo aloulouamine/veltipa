@@ -168,7 +168,7 @@ Les images de ce README sont composées à partir de ces captures : `python3 ci/
 | `src/hotkey.rs` | Raccourci global ⌘⇧Z |
 | `src/keyboard.rs` | Trouve la touche « Z » selon la disposition (AZERTY, QWERTZ…) |
 | `src/tray.rs` | Icône et menu de la barre des menus |
-| `src/platform.rs` | Afficher/masquer via `NSApplication` sur macOS, placement près du pointeur |
+| `src/platform.rs` | Afficher/masquer via `NSApplication` sur macOS, placement près du pointeur, icône du Dock |
 
 </details>
 
