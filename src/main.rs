@@ -67,7 +67,9 @@ fn main() -> eframe::Result<()> {
     };
     let history = Arc::new(Mutex::new(history));
 
+    let settings = settings::Settings::load(&settings::default_path());
     let options = eframe::NativeOptions {
+        event_loop_builder: platform::launch_hook(settings.hide_dock_icon),
         viewport: egui::ViewportBuilder::default()
             .with_title("Veltipa")
             .with_inner_size([540.0, 640.0])
@@ -85,7 +87,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             instance.serve(cc.egui_ctx.clone());
-            Ok(Box::new(app::CopyApp::new(cc, history)))
+            Ok(Box::new(app::CopyApp::new(cc, history, settings)))
         }),
     )
 }

@@ -20,6 +20,8 @@ pub struct Settings {
     pub save_images: bool,
     /// Coller l'élément choisi dans l'application d'où l'historique a été ouvert.
     pub auto_paste: bool,
+    /// Retirer l'icône du Dock (et l'app de ⌘Tab) : seule reste celle de la barre des menus.
+    pub hide_dock_icon: bool,
     /// Limites (valeurs par défaut = celles d'origine, en dur dans le code).
     pub max_items: usize,
     pub max_images: usize,
@@ -41,6 +43,7 @@ impl Default for Settings {
             hide_after_copy: true,
             save_images: true,
             auto_paste: true,
+            hide_dock_icon: false,
             max_items: crate::history::MAX_ITEMS,
             max_images: crate::history::MAX_IMAGES,
             max_text_kb: crate::history::MAX_ITEM_BYTES / 1000,
@@ -103,14 +106,18 @@ impl Settings {
 
     /// Les limites (seulement) remises aux valeurs par défaut.
     pub fn with_default_limits(&self) -> Self {
-        let d = Self::default();
+        self.with_limits_of(&Self::default())
+    }
+
+    /// Ces réglages, avec les limites (seulement) de `other`.
+    pub fn with_limits_of(&self, other: &Self) -> Self {
         Self {
-            max_items: d.max_items,
-            max_images: d.max_images,
-            max_text_kb: d.max_text_kb,
-            max_total_mb: d.max_total_mb,
-            max_image_mp: d.max_image_mp,
-            retention_days: d.retention_days,
+            max_items: other.max_items,
+            max_images: other.max_images,
+            max_text_kb: other.max_text_kb,
+            max_total_mb: other.max_total_mb,
+            max_image_mp: other.max_image_mp,
+            retention_days: other.retention_days,
             ..self.clone()
         }
     }
@@ -213,6 +220,7 @@ mod tests {
             hide_after_copy: false,
             save_images: false,
             auto_paste: false,
+            hide_dock_icon: true,
             max_items: 42,
             max_images: 3,
             max_text_kb: 64,
@@ -229,6 +237,7 @@ mod tests {
         let partial = Settings::load(&path);
         assert!(partial.save_passwords);
         assert!(partial.hide_after_copy, "champ absent → valeur par défaut");
+        assert!(!partial.hide_dock_icon, "l'icône du Dock reste par défaut");
 
         fs::write(&path, "pas du json").unwrap();
         assert_eq!(
