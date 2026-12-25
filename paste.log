@@ -1,0 +1,6 @@
+app cible : pid 1776
+autorisation Accessibilité : true
+cible pid 1776 → Pasted
+champ de la cible : « colle-auto-20189 »
+SUCCÈS
+ci/paste_test.sh: line 32:  1776 Terminated: 15          /tmp/paste_target
