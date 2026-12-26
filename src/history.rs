@@ -270,6 +270,14 @@ impl History {
         }
     }
 
+    /// Pinned items of this tab that cannot be decrypted.
+    pub fn tab_locked(&self, tab: i64) -> usize {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .map_or(0, |t| t.locked)
+    }
+
     pub fn pinned_id(&self, tab: i64, index: usize) -> Option<i64> {
         self.tabs
             .iter()
@@ -428,8 +436,7 @@ impl History {
         self.items[index].sensitive = sensitive;
         self.items[index].cache = ItemCache::default();
         if let Some(store) = &self.store {
-            store.delete(&old);
-            store.upsert(&self.items[index]);
+            store.replace(&old, &self.items[index]);
         }
         self.version += 1;
         true
@@ -491,13 +498,14 @@ impl History {
         self.version += 1;
     }
 
-    /// Indices des éléments correspondant à la requête : chaque mot doit apparaître
-    /// (sans tenir compte de la casse ni des accents). Une requête vide renvoie tout.
-    /// Les éléments masqués (mots de passe) ne sont jamais retrouvés par la recherche.
+    #[cfg(test)]
     pub fn search(&self, query: &str) -> Vec<usize> {
         self.search_tab(None, query)
     }
 
+    /// Indices des éléments correspondant à la requête : chaque mot doit apparaître
+    /// (sans tenir compte de la casse ni des accents). Une requête vide renvoie tout.
+    /// Les éléments masqués (mots de passe) ne sont jamais retrouvés par la recherche.
     pub fn search_tab(&self, tab: Option<i64>, query: &str) -> Vec<usize> {
         let words: Vec<String> = query.split_whitespace().map(fold).collect();
         self.tab_items(tab)

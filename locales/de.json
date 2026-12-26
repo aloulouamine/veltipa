@@ -14,6 +14,7 @@
   "tabs.duplicate": "Dieser Inhalt ist bereits in diesem Tab.",
   "tabs.unavailable": "Datenbank nicht verfügbar",
   "tabs.save_failed": "Nicht gespeichert: {error}",
+  "tabs.locked": "Gesperrte Einträge, die nicht entschlüsselt werden können: {n}",
   "app.title": "Zwischenablage",
   "search.hint": "Verlauf durchsuchen…",
   "footer.pause": "Pause",

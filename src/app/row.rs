@@ -662,6 +662,7 @@ mod tests {
                 id: 1,
                 item: img("aaa"),
             }],
+            locked: 0,
         });
         assert_eq!(image_hashes(&h), HashSet::from(["aaa", "bbb"]));
         h.clear();

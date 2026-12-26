@@ -14,6 +14,7 @@
   "tabs.duplicate": "Ce contenu existe déjà dans cet onglet.",
   "tabs.unavailable": "Base de données indisponible",
   "tabs.save_failed": "Non enregistré : {error}",
+  "tabs.locked": "Éléments verrouillés, impossibles à déchiffrer : {n}",
   "app.title": "Presse-papiers",
   "search.hint": "Rechercher dans l'historique…",
   "footer.pause": "Pause",

@@ -14,6 +14,7 @@
   "tabs.duplicate": "This content is already in this tab.",
   "tabs.unavailable": "Database unavailable",
   "tabs.save_failed": "Not saved: {error}",
+  "tabs.locked": "Locked items that cannot be decrypted: {n}",
   "app.title": "Clipboard",
   "search.hint": "Search history…",
   "footer.pause": "Pause",

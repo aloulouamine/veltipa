@@ -4,9 +4,20 @@ use crate::history::{Item, ItemKind};
 use crate::storage::TabEdit;
 
 pub(super) enum Dialog {
-    Name { id: Option<i64>, text: String },
-    Text { id: Option<i64>, item: Item },
-    Pin { item: Item, name: String },
+    Name {
+        id: Option<i64>,
+        text: String,
+    },
+    Text {
+        id: Option<i64>,
+        item: Item,
+        /// Detection still presets the password checkbox.
+        detect: bool,
+    },
+    Pin {
+        item: Item,
+        name: String,
+    },
     Delete(i64),
 }
 
@@ -36,7 +47,7 @@ impl CopyApp {
     }
 
     pub(super) fn keys_owned_by_panel(&self) -> bool {
-        self.settings_popup.open || self.tab_dialog.is_some() || self.confirm_clear
+        self.settings_popup.open || self.tab_dialog.is_some()
     }
 
     fn select_tab(&mut self, tab: Option<i64>) {
@@ -185,9 +196,17 @@ impl CopyApp {
                     self.open_dialog(Dialog::Delete(id));
                 }
             });
+            self.locked_label(ui, id, p);
         }
         ui.add_space(4.0);
         (shown.inner_rect, selected_rect)
+    }
+
+    fn locked_label(&self, ui: &mut Ui, tab: i64, p: &Palette) {
+        let locked = self.history.lock_safe().tab_locked(tab);
+        if locked > 0 {
+            widgets::paragraph(ui, &t!("tabs.locked", n = locked), 12.5, p.danger);
+        }
     }
 
     fn add_tab_button(&mut self, ui: &mut Ui, p: &Palette) {
@@ -228,7 +247,8 @@ impl CopyApp {
             None => (None, Item::text("", history::now_secs(), false)),
         };
         drop(h);
-        self.open_dialog(Dialog::Text { id, item });
+        let detect = id.is_none() && self.settings.detect_passwords;
+        self.open_dialog(Dialog::Text { id, item, detect });
     }
 
     pub(super) fn tab_dialog_ui(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -288,7 +308,7 @@ impl CopyApp {
                             }
                         });
                     }
-                    Dialog::Text { id, item } => {
+                    Dialog::Text { id, item, detect } => {
                         egui::ScrollArea::vertical()
                             .max_height((ctx.content_rect().height() - 190.0).clamp(60.0, 240.0))
                             .show(ui, |ui| {
@@ -302,8 +322,17 @@ impl CopyApp {
                                 if focus {
                                     edit.request_focus();
                                 }
+                                if edit.changed() && *detect {
+                                    item.sensitive =
+                                        crate::pasteboard::looks_like_password(&item.text);
+                                }
                             });
-                        ui.checkbox(&mut item.sensitive, wt(t!("row.password"), 13.0, p.text));
+                        if ui
+                            .checkbox(&mut item.sensitive, wt(t!("row.password"), 13.0, p.text))
+                            .changed()
+                        {
+                            *detect = false;
+                        }
                         if ui
                             .add_enabled(
                                 !item.text.trim().is_empty(),
@@ -311,10 +340,7 @@ impl CopyApp {
                             )
                             .clicked()
                         {
-                            let mut saved = item.clone();
-                            // Typed secrets follow detection, but are never silently discarded.
-                            saved.sensitive |= self.settings.detect_passwords
-                                && crate::pasteboard::looks_like_password(&saved.text);
+                            let saved = item.clone();
                             let edit = match id {
                                 Some(id) => TabEdit::UpdateItem(*id, saved),
                                 None => TabEdit::Pin(self.selected_tab.unwrap(), saved),
@@ -364,6 +390,7 @@ impl CopyApp {
                     }
                     Dialog::Delete(id) => {
                         widgets::paragraph(ui, t!("tabs.delete_confirm"), 14.0, p.text);
+                        self.locked_label(ui, *id, p);
                         if ui.button(wt(t!("tabs.delete"), 13.0, p.danger)).clicked()
                             && self.edit_tab(TabEdit::Delete(*id))
                         {
@@ -401,6 +428,7 @@ mod tests {
                     id: 1,
                     item: Item::text("first searchable", 1, false),
                 }],
+                locked: 0,
             },
             crate::storage::Tab {
                 id: 2,
@@ -409,6 +437,7 @@ mod tests {
                     id: 2,
                     item: Item::text("second searchable", 1, false),
                 }],
+                locked: 0,
             },
         ];
         CopyApp {
@@ -458,6 +487,7 @@ mod tests {
                     id,
                     name: format!("Long tab name {id} — بريد إلكتروني تجريبي"),
                     items: vec![],
+                    locked: 0,
                 })
                 .collect();
             let ctx = egui::Context::default();
@@ -549,6 +579,7 @@ mod tests {
                     app.tab_dialog = Some(Dialog::Text {
                         id: None,
                         item: Item::default(),
+                        detect: false,
                     })
                 }
                 _ => app.settings_popup.open = true,
@@ -584,6 +615,122 @@ mod tests {
             );
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn armed_clear_keeps_the_keyboard_and_is_cancelled_by_switching_tab() {
+        let mut app = app();
+        app.history.lock_safe().push("searchable again".into());
+        app.confirm_clear = true;
+        let rows = app.rows();
+        let ctx = egui::Context::default();
+        let press = |app: &mut CopyApp, event| {
+            let mut pending = Pending::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ui| {
+                    app.handle_tab_keys(ui.ctx());
+                    pending = app.handle_keys(ui.ctx(), &rows);
+                },
+            );
+            output.textures_delta.clear();
+            pending
+        };
+        press(&mut app, key(egui::Key::ArrowDown, egui::Modifiers::NONE));
+        assert_eq!(app.selected, 1);
+        let pending = press(&mut app, key(egui::Key::Enter, egui::Modifiers::NONE));
+        assert_eq!(pending.copy, Some(1));
+        press(&mut app, key(egui::Key::Escape, egui::Modifiers::NONE));
+        assert_eq!(app.query, "");
+        assert!(app.confirm_clear);
+        press(&mut app, key(egui::Key::ArrowRight, egui::Modifiers::NONE));
+        assert_eq!(app.selected_tab, Some(1));
+        assert!(!app.confirm_clear);
+    }
+
+    #[test]
+    fn detection_presets_new_text_but_the_users_choice_is_saved() {
+        let dir = std::env::temp_dir().join(format!("veltipa-editor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let k = crate::crypto::generate_key();
+        let (store, _) =
+            crate::storage::Store::open(dir.join("h.db"), None, None, Box::new(move || Ok(k)))
+                .unwrap();
+        let mut app = app();
+        app.settings.detect_passwords = true;
+        app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![])));
+        assert!(app.edit_tab(TabEdit::Add("Templates".into())));
+        let tab = app.history.lock_safe().tabs[0].id;
+        app.select_tab(Some(tab));
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx, i18n::Lang::En);
+        let press = |app: &mut CopyApp, event: Option<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480.0, 600.0),
+                    )),
+                    events: event.into_iter().collect(),
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = theme::palette_ctx(ui.ctx());
+                    app.tab_dialog_ui(ui.ctx(), &p);
+                },
+            );
+            output.textures_delta.clear();
+        };
+        let plain = |k| Some(key(k, egui::Modifiers::NONE));
+        let marked = |app: &CopyApp| match &app.tab_dialog {
+            Some(Dialog::Text { item, .. }) => item.sensitive,
+            _ => panic!("editor closed"),
+        };
+
+        app.open_text_dialog(None);
+        for _ in 0..3 {
+            press(&mut app, None);
+        }
+        press(
+            &mut app,
+            Some(egui::Event::Text("Ticket-2026-Alpha".into())),
+        );
+        assert!(marked(&app), "detection presets the checkbox");
+        press(&mut app, plain(egui::Key::Tab));
+        press(&mut app, None);
+        press(&mut app, plain(egui::Key::Space));
+        press(&mut app, None);
+        assert!(!marked(&app), "the user unticks it");
+        press(&mut app, plain(egui::Key::Tab));
+        press(&mut app, None);
+        press(&mut app, plain(egui::Key::Enter));
+        press(&mut app, None);
+        assert!(app.tab_dialog.is_none(), "saved");
+        let saved = |app: &CopyApp| app.history.lock_safe().tabs[0].items[0].item.clone();
+        assert_eq!(saved(&app).text, "Ticket-2026-Alpha");
+        assert!(!saved(&app).sensitive);
+
+        app.open_text_dialog(Some(0));
+        for _ in 0..3 {
+            press(&mut app, None);
+        }
+        press(&mut app, Some(egui::Event::Text("9".into())));
+        assert!(!marked(&app), "editing never marks again");
+        for _ in 0..2 {
+            press(&mut app, plain(egui::Key::Tab));
+            press(&mut app, None);
+        }
+        press(&mut app, plain(egui::Key::Enter));
+        press(&mut app, None);
+        assert!(app.tab_dialog.is_none(), "saved");
+        assert_eq!(saved(&app).text.len(), "Ticket-2026-Alpha9".len());
+        assert!(!saved(&app).sensitive);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

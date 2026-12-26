@@ -13,6 +13,7 @@
 
 use crate::crypto::{self, Cipher, Key};
 use crate::history::{Item, ItemKind};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
@@ -27,6 +28,7 @@ pub type KeyProvider = Box<dyn FnMut() -> Result<Key, String> + Send>;
 
 enum Cmd {
     Upsert(Item),
+    Replace(Item, Item),
     Delete(Item),
     Clear,
     Tabs(Option<TabEdit>, Sender<Result<Vec<Tab>, String>>),
@@ -39,6 +41,8 @@ pub struct Tab {
     pub id: i64,
     pub name: String,
     pub items: Vec<PinnedItem>,
+    /// Rows kept on disk that the current key cannot decrypt.
+    pub locked: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +125,11 @@ impl Store {
 
     pub fn upsert(&self, item: &Item) {
         self.send(Cmd::Upsert(item.clone()));
+    }
+
+    /// Same content, stored differently (marked or unmarked): its image files are kept.
+    pub fn replace(&self, old: &Item, new: &Item) {
+        self.send(Cmd::Replace(old.clone(), new.clone()));
     }
 
     pub fn delete(&self, item: &Item) {
@@ -206,23 +215,24 @@ fn worker(
     for cmd in rx.iter() {
         let result = match cmd {
             Cmd::Upsert(item) => rt.block_on(db.upsert(&item)),
+            Cmd::Replace(old, new) => rt.block_on(async {
+                db.delete(&old).await?;
+                db.upsert(&new).await
+            }),
             Cmd::Delete(item) => {
                 let r = rt.block_on(db.delete(&item));
                 if r.is_ok() && item.kind == ItemKind::Image {
                     if let Some(dir) = &images_dir {
-                        let _ = rt.block_on(db.cleanup_image(dir, &item.text));
+                        rt.block_on(db.release_images(dir, [item.text]));
                     }
                 }
                 r
             }
             Cmd::Clear => {
-                let hashes = rt.block_on(db.image_hashes());
                 let r = rt.block_on(db.exec("DELETE FROM items"));
                 if r.is_ok() {
-                    if let (Some(dir), Ok(hashes)) = (&images_dir, hashes) {
-                        for hash in hashes {
-                            let _ = rt.block_on(db.cleanup_image(dir, &hash));
-                        }
+                    if let Some(dir) = &images_dir {
+                        rt.block_on(db.sweep_images(dir));
                     }
                 }
                 r
@@ -230,7 +240,7 @@ fn worker(
             Cmd::Tabs(edit, ack) => {
                 let result = rt.block_on(async {
                     if let Some(edit) = edit {
-                        let hashes = db.image_hashes().await?;
+                        let (hashes, _) = db.image_refs(&["items", "pinned_items"]).await?;
                         // The chooser may outlive the history entry (expiry/eviction).
                         // Do not save an image whose last owner already released it.
                         if let TabEdit::Pin(_, item) = &edit {
@@ -246,20 +256,25 @@ fn worker(
                         }
                         db.edit_tab(edit).await?;
                         if let Some(dir) = &images_dir {
-                            for hash in hashes {
-                                db.cleanup_image(dir, &hash).await?;
-                            }
+                            db.release_images(dir, hashes).await;
                         }
                     }
-                    db.tabs().await
+                    let tabs = db.tabs().await?;
+                    let locked: usize = tabs.iter().map(|t| t.locked).sum();
+                    if locked > 0 {
+                        log::warn!("{locked} élément(s) épinglé(s) non déchiffrable(s) (clé absente ou différente) : conservés");
+                    }
+                    Ok(tabs)
                 });
                 let _ = ack.send(result);
                 Ok(())
             }
-            Cmd::CleanupImage(hash) => match &images_dir {
-                Some(dir) => rt.block_on(db.cleanup_image(dir, &hash)),
-                None => Ok(()),
-            },
+            Cmd::CleanupImage(hash) => {
+                if let Some(dir) = &images_dir {
+                    rt.block_on(db.release_images(dir, [hash]));
+                }
+                Ok(())
+            }
             Cmd::Shutdown(ack) => {
                 shutdown_ack = Some(ack);
                 break;
@@ -363,33 +378,70 @@ impl Db {
         Ok(rows.next().await.map_err(|e| e.to_string())?.is_some())
     }
 
-    async fn image_hashes(&self) -> Result<Vec<String>, String> {
-        let mut rows = self.conn.query(
-            "SELECT text FROM items WHERE kind = 'image' UNION SELECT text FROM pinned_items WHERE kind = 'image'", ()
-        ).await.map_err(|e| e.to_string())?;
-        let mut hashes = Vec::new();
-        while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
-            if let Ok(turso::Value::Text(hash)) = row.get_value(0) {
-                hashes.push(hash);
+    /// Plain hashes of the images referenced by `tables`, and how many references
+    /// could not be read (missing or different key).
+    async fn image_refs(&mut self, tables: &[&str]) -> Result<(HashSet<String>, usize), String> {
+        let mut stored = Vec::new();
+        let mut unreadable = 0;
+        for table in tables {
+            let mut rows = self
+                .conn
+                .query(
+                    &format!("SELECT text FROM {table} WHERE kind = 'image'"),
+                    (),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                match row.get_value(0) {
+                    Ok(turso::Value::Text(text)) => stored.push(text),
+                    _ => unreadable += 1,
+                }
             }
         }
-        Ok(hashes)
+        let mut hashes = HashSet::new();
+        for text in stored {
+            if !crypto::is_encrypted(&text) {
+                hashes.insert(text);
+                continue;
+            }
+            match self.cipher().and_then(|c| c.decrypt(&text)) {
+                Ok(hash) => {
+                    hashes.insert(hash);
+                }
+                Err(_) => unreadable += 1,
+            }
+        }
+        Ok((hashes, unreadable))
     }
 
-    async fn cleanup_image(&self, dir: &Path, hash: &str) -> Result<(), String> {
-        let mut rows = self
-            .conn
-            .query(
-                "SELECT 1 FROM items WHERE kind = 'image' AND text = ?1
-             UNION ALL SELECT 1 FROM pinned_items WHERE kind = 'image' AND text = ?1 LIMIT 1",
-                [hash],
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        if rows.next().await.map_err(|e| e.to_string())?.is_none() {
-            crate::media::remove(dir, hash);
+    /// Deletes the files of `hashes` that neither the history nor a tab references.
+    async fn release_images(&mut self, dir: &Path, hashes: impl IntoIterator<Item = String>) {
+        match self.image_refs(&["items", "pinned_items"]).await {
+            Ok((owned, unreadable)) => {
+                for hash in hashes.into_iter().filter(|h| !owned.contains(h)) {
+                    if unreadable == 0 {
+                        crate::media::remove(dir, &hash);
+                    } else {
+                        log::warn!(
+                            "image {hash} conservée : {unreadable} référence(s) illisible(s)"
+                        );
+                    }
+                }
+            }
+            Err(e) => log::warn!("images conservées, références illisibles : {e}"),
         }
-        Ok(())
+    }
+
+    /// Deletes every image file that no pinned item references.
+    async fn sweep_images(&mut self, dir: &Path) {
+        match self.image_refs(&["pinned_items"]).await {
+            Ok((pinned, 0)) => crate::media::remove_except(dir, &pinned),
+            Ok((_, unreadable)) => {
+                log::warn!("images conservées : {unreadable} image(s) épinglée(s) illisible(s)")
+            }
+            Err(e) => log::warn!("images conservées, références illisibles : {e}"),
+        }
     }
 
     async fn tabs(&mut self) -> Result<Vec<Tab>, String> {
@@ -407,6 +459,7 @@ impl Db {
                     id,
                     name,
                     items: Vec::new(),
+                    locked: 0,
                 });
             }
         }
@@ -428,7 +481,10 @@ impl Db {
                 let plain = if crypto::is_encrypted(&stored) {
                     match self.cipher().and_then(|c| c.decrypt(&stored)) {
                         Ok(plain) => plain,
-                        Err(_) => continue, // Keep inaccessible rows on disk.
+                        Err(_) => {
+                            tab.locked += 1; // Keep inaccessible rows on disk.
+                            continue;
+                        }
                     }
                 } else {
                     stored
@@ -977,6 +1033,138 @@ mod tests {
         store.tabs(None).unwrap();
         assert!(!full.exists(), "last reference releases the file");
         store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clearing_history_leaves_only_pinned_image_files() {
+        let k = crypto::generate_key();
+        let dir = temp_dir("clear-images");
+        let images = dir.join("images");
+        let path = dir.join("h.db");
+        let save = |shade: u8, sensitive: bool| {
+            let saved =
+                crate::media::save_rgba(&images, 4, 4, vec![shade; 64], &Cipher::new(&k)).unwrap();
+            Item {
+                text: saved.hash,
+                kind: ItemKind::Image,
+                sensitive,
+                ..Default::default()
+            }
+        };
+        let files = || {
+            let mut names: Vec<_> = std::fs::read_dir(&images)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            names.sort();
+            names
+        };
+        let expected = |items: &[&Item]| {
+            let mut names: Vec<_> = items
+                .iter()
+                .flat_map(|i| {
+                    [
+                        crate::media::full_path(&images, &i.text),
+                        crate::media::thumb_path(&images, &i.text),
+                    ]
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let (plain, secret_image) = (save(1, false), save(2, true));
+        let (pinned, pinned_secret) = (save(3, false), save(4, true));
+        save(5, false);
+        std::fs::write(images.join("interrupted.png.tmp"), b"partial").unwrap();
+
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
+        let tab = store.tabs(Some(TabEdit::Add("A".into()))).unwrap()[0].id;
+        for image in [&plain, &secret_image, &pinned, &pinned_secret] {
+            store.upsert(image);
+        }
+        for image in [&pinned, &pinned_secret] {
+            store.tabs(Some(TabEdit::Pin(tab, image.clone()))).unwrap();
+        }
+        store.clear();
+        assert_eq!(store.tabs(None).unwrap()[0].items.len(), 2);
+        assert_eq!(files(), expected(&[&pinned, &pinned_secret]));
+        store.close(Duration::from_secs(5));
+
+        let late = save(6, false);
+        let no_key: KeyProvider = Box::new(|| Err("test: no key".into()));
+        let (store, _) = Store::open(path, None, Some(images.clone()), no_key).unwrap();
+        store.upsert(&late);
+        store.clear();
+        assert_eq!(store.tabs(None).unwrap()[0].locked, 1);
+        assert_eq!(
+            files(),
+            expected(&[&pinned, &pinned_secret, &late]),
+            "nothing is swept while a pinned image cannot be identified"
+        );
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn marking_and_unmarking_an_image_keeps_its_files_until_it_is_deleted() {
+        use crate::history::History;
+        let k = crypto::generate_key();
+        let dir = temp_dir("mark-image");
+        let images = dir.join("images");
+        let path = dir.join("h.db");
+        let saved = crate::media::save_rgba(&images, 4, 4, vec![9; 64], &Cipher::new(&k)).unwrap();
+        let image = Item {
+            text: saved.hash.clone(),
+            kind: ItemKind::Image,
+            ..Default::default()
+        };
+        let full = crate::media::full_path(&images, &saved.hash);
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
+        store.upsert(&image);
+        let mut items = vec![image];
+        for sensitive in [true, false, true] {
+            let mut h = History::with_store(store.clone(), items);
+            assert!(h.set_sensitive(0, sensitive));
+            store.tabs(None).unwrap();
+            assert!(full.exists(), "sensitive={sensitive}");
+            items = h.items().to_vec();
+        }
+        store.close(Duration::from_secs(5));
+
+        let (store, items) = Store::open(path, None, Some(images), keys(k)).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].sensitive && items[0].text == saved.hash);
+        let mut h = History::with_store(store.clone(), items);
+        h.remove(0);
+        store.tabs(None).unwrap();
+        assert!(!full.exists());
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn undecryptable_pins_are_counted_per_tab() {
+        let k = crypto::generate_key();
+        let dir = temp_dir("locked-pins");
+        let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+        let a = store.tabs(Some(TabEdit::Add("A".into()))).unwrap()[0].id;
+        store.tabs(Some(TabEdit::Add("B".into()))).unwrap();
+        for pin in [secret("one", 1), secret("two", 2), item("plain", 3)] {
+            store.tabs(Some(TabEdit::Pin(a, pin))).unwrap();
+        }
+        store.close(Duration::from_secs(5));
+        let count = |provider: KeyProvider| {
+            let (store, _) = Store::open(path.clone(), None, None, provider).unwrap();
+            let tabs = store.tabs(None).unwrap();
+            store.close(Duration::from_secs(5));
+            tabs.iter()
+                .map(|t| (t.items.len(), t.locked))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(count(keys(crypto::generate_key())), [(1, 2), (0, 0)]);
+        assert_eq!(count(keys(k)), [(3, 0), (0, 0)]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

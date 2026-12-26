@@ -187,14 +187,10 @@ impl CopyApp {
             all
         } else {
             Arc::new(
-                (if self.selected_tab.is_none() {
-                    h.search(&self.query)
-                } else {
-                    h.search_tab(self.selected_tab, &self.query)
-                })
-                .into_iter()
-                .filter_map(|i| all.get(i).cloned())
-                .collect(),
+                h.search_tab(self.selected_tab, &self.query)
+                    .into_iter()
+                    .filter_map(|i| all.get(i).cloned())
+                    .collect(),
             )
         };
         self.cache = Some((self.selected_tab, version, self.query.clone(), rows.clone()));
@@ -305,9 +301,6 @@ impl CopyApp {
                     .zip(h.tab_item(Some(tab), index).cloned())
             };
             if let Some((id, mut item)) = edit {
-                if item.kind != history::ItemKind::Text {
-                    return;
-                }
                 item.sensitive = !item.sensitive;
                 item.cache = Default::default();
                 self.edit_tab(crate::storage::TabEdit::UpdateItem(id, item));
@@ -316,12 +309,6 @@ impl CopyApp {
         }
         let now_sensitive = {
             let mut h = self.history.lock_safe();
-            if h.items()
-                .get(index)
-                .is_some_and(|it| it.kind != history::ItemKind::Text)
-            {
-                return;
-            }
             let Some(current) = h.items().get(index).map(|it| it.sensitive) else {
                 return;
             };
@@ -509,9 +496,7 @@ impl CopyApp {
             self.scroll_to_selected = true;
         }
         if esc {
-            if self.settings_popup.open {
-                self.settings_popup.open = false;
-            } else if self.query.is_empty() {
+            if self.query.is_empty() {
                 platform::hide_window(ctx);
             } else {
                 self.query.clear();
@@ -724,9 +709,11 @@ impl CopyApp {
             .frame(Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(8, 0)))
             .show(root, |ui| {
                 if rows.is_empty() {
-                    if self.selected_tab.is_some() && total == 0 {
-                        ui.add_space(24.0);
-                        widgets::paragraph(ui, t!("tabs.empty"), 14.0, p.text_muted);
+                    if let Some(tab) = self.selected_tab.filter(|_| total == 0) {
+                        if self.history.lock_safe().tab_locked(tab) == 0 {
+                            ui.add_space(24.0);
+                            widgets::paragraph(ui, t!("tabs.empty"), 14.0, p.text_muted);
+                        }
                         return;
                     }
                     empty_state(ui, total == 0, &self.query, p);

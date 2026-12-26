@@ -14,6 +14,7 @@
   "tabs.duplicate": "هذا المحتوى موجود بالفعل في هذا التبويب.",
   "tabs.unavailable": "قاعدة البيانات غير متاحة",
   "tabs.save_failed": "لم يُحفظ: {error}",
+  "tabs.locked": "عناصر مقفلة يتعذّر فك تشفيرها: {n}",
   "app.title": "الحافظة",
   "search.hint": "ابحث في السجل…",
   "footer.pause": "إيقاف مؤقت",

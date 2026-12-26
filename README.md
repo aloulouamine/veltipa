@@ -88,7 +88,7 @@ La recherche et les raccourcis de la liste s'appliquent uniquement à l'onglet s
 
 Les éléments épinglés **n'expirent jamais** et sont exclus des limites de taille et de nombre, de **Tout effacer** et de la suppression des mots de passe dans les réglages. Le compteur concerne l'onglet affiché ; **Tout effacer** n'est proposé que dans l'historique. Renommer ou supprimer un onglet se fait sous sa barre ; supprimer demande confirmation et efface ses éléments.
 
-Les secrets épinglés restent chiffrés, masqués et exclus de la recherche. Si le chiffrement n'est pas disponible, l'enregistrement échoue avec un message explicite. Les flèches et les touches de validation/suppression restent dans l'éditeur ou les réglages lorsqu'ils sont ouverts.
+Les secrets épinglés restent chiffrés, masqués et exclus de la recherche. Si le chiffrement n'est pas disponible, l'enregistrement échoue avec un message explicite. Les éléments épinglés impossibles à déchiffrer sont conservés ; leur nombre est affiché dans l'onglet et dans la confirmation de suppression. Les flèches et les touches de validation/suppression restent dans l'éditeur ou les réglages lorsqu'ils sont ouverts.
 
 ## Réglages
 
