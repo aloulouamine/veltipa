@@ -234,8 +234,14 @@ fn worker(
                         // The chooser may outlive the history entry (expiry/eviction).
                         // Do not save an image whose last owner already released it.
                         if let TabEdit::Pin(_, item) = &edit {
-                            if item.kind == ItemKind::Image && !hashes.contains(&item.text) {
-                                return Err(t!("row.missing").into());
+                            if item.kind == ItemKind::Image {
+                                let incomplete = images_dir.as_ref().is_some_and(|dir| {
+                                    !crate::media::full_path(dir, &item.text).is_file()
+                                        || !crate::media::thumb_path(dir, &item.text).is_file()
+                                });
+                                if !hashes.contains(&item.text) || incomplete {
+                                    return Err(t!("row.missing").into());
+                                }
                             }
                         }
                         db.edit_tab(edit).await?;
@@ -932,6 +938,17 @@ mod tests {
         let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let a = store.tabs(Some(TabEdit::Add("A".into()))).unwrap()[0].id;
         let b = store.tabs(Some(TabEdit::Add("B".into()))).unwrap()[1].id;
+        let pending = Item {
+            text: "pending-encoding".into(),
+            kind: ItemKind::Image,
+            ..Default::default()
+        };
+        store.upsert(&pending);
+        assert!(
+            store.tabs(Some(TabEdit::Pin(a, pending.clone()))).is_err(),
+            "an image still being encoded must not become a permanently broken pin"
+        );
+        store.delete(&pending);
         store.upsert(&image);
         store.tabs(Some(TabEdit::Pin(a, image.clone()))).unwrap();
         store.tabs(Some(TabEdit::Pin(b, image.clone()))).unwrap();
