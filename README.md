@@ -29,8 +29,9 @@ L'application s'appelle désormais **Veltipa**. Quittez l'ancienne application C
 - **Vos secrets restent secrets.** Les copies de 1Password, Bitwarden ou du trousseau sont ignorées. Les mots de passe copiés depuis une extension de navigateur sont repérés automatiquement. Ceux que vous choisissez de garder, comme vos images, sont chiffrés en AES-256 avec une clé rangée dans le trousseau macOS.
 - **Tout ce que vous copiez, pas seulement du texte.** Captures d'écran avec vignette et aperçu, fichiers du Finder (vidéos, PDF, dossiers), liens.
 - **Retrouvé en une frappe.** Recherche instantanée, sans tenir compte des accents ni de la casse, dans des milliers d'éléments.
+- **Vos modèles, toujours à portée de main.** Créez autant d'onglets nommés que nécessaire, épinglez une copie avec le bouton **+** de sa ligne ou saisissez un **Nouveau texte**. Les textes restent modifiables (bouton **✎**) et conservent leurs retours à la ligne.
 - **Dans votre langue.** 11 langues, interface entièrement en miroir pour l'arabe, chinois, japonais et coréen avec les polices du système.
-- **Léger et discret.** Écrit en Rust : le presse-papiers n'est lu que lorsqu'il change, la base vit dans son propre thread, l'interface ne bloque jamais.
+- **Léger et discret.** Écrit en Rust : le presse-papiers n'est lu que lorsqu'il change et la base vit dans son propre thread.
 
 ### Face à l'historique intégré de macOS
 
@@ -72,10 +73,22 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 | --- | --- |
 | **⌘⇧Z** | Ouvrir l'historique près du pointeur, sur l'écran et le bureau actifs, ou le masquer s'il est au premier plan (fonctionne en AZERTY, QWERTZ…) |
 | **↑ / ↓** | Se déplacer dans la liste |
+| **← / →** | Changer d'onglet, même pendant une recherche (sans boucler ; sens inversé en arabe) |
+| **⌥← / ⌥→**, **⌘← / ⌘→** | Déplacer le curseur dans la recherche |
 | **Entrée** ou clic | Coller l'élément dans l'app d'origine |
 | **⌘⌫** | Supprimer l'élément sélectionné |
 | **⌘L** | Marquer ou démarquer un élément comme mot de passe |
 | **Échap** | Vider la recherche, puis masquer la fenêtre |
+
+### Onglets épinglés
+
+L'onglet **Historique** reçoit toujours les nouvelles copies et garde ses limites habituelles. Épingler copie un élément dans un onglet sans le retirer de l'historique ; un même contenu n'apparaît qu'une fois par onglet, mais peut appartenir à plusieurs onglets. Les onglets et leurs éléments gardent leur ordre d'insertion.
+
+La recherche et les raccourcis de la liste s'appliquent uniquement à l'onglet sélectionné. Changer d'onglet conserve la recherche et remet la sélection en tête. Coller un élément épinglé ne le déplace pas et ne l'ajoute pas à l'historique. La fenêtre retrouve le dernier onglet de la session ; un nouveau lancement commence sur l'historique.
+
+Les éléments épinglés **n'expirent jamais** et sont exclus des limites de taille et de nombre, de **Tout effacer** et de la suppression des mots de passe dans les réglages. Le compteur concerne l'onglet affiché ; **Tout effacer** n'est proposé que dans l'historique. Renommer ou supprimer un onglet se fait sous sa barre ; supprimer demande confirmation et efface ses éléments.
+
+Les secrets épinglés restent chiffrés, masqués et exclus de la recherche. Si le chiffrement n'est pas disponible, l'enregistrement échoue avec un message explicite. Les flèches et les touches de validation/suppression restent dans l'éditeur ou les réglages lorsqu'ils sont ouverts.
 
 ## Réglages
 
@@ -119,7 +132,7 @@ Les fichiers copiés depuis le Finder sont gardés par leur emplacement, pas cop
 ## Feuille de route
 
 - [ ] Exclure certaines applications de l'historique
-- [ ] Épingler des favoris
+- [x] Épingler des favoris et des modèles dans des onglets
 - [ ] Coller en texte brut
 - [ ] Raccourci global configurable
 - [x] Mode barre des menus seule (sans icône dans le Dock)
@@ -161,6 +174,7 @@ Les images de ce README sont composées à partir de ces captures : `python3 ci/
 | `src/login_item.rs` | Ouverture au démarrage (`SMAppService`) |
 | `src/app/mod.rs` | Interface egui : état, recherche, pied de page, raccourcis clavier |
 | `src/app/row.rs` | Lignes de la liste : aperçu, icône, vignette, actions |
+| `src/app/tabs.rs` | Onglets épinglés, navigation gauche/droite, dialogues et éditeur de texte |
 | `src/app/settings_panel.rs` | Panneau Réglages (Général, Limites) |
 | `src/app/widgets.rs` | Composants (interrupteur, touches, texte bidirectionnel) |
 | `src/icons.rs` | Icônes vectorielles |

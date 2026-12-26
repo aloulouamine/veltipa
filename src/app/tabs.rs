@@ -1,0 +1,638 @@
+//! Pinned-tab controls and editors. Dialog keys never reach the history list.
+use super::*;
+use crate::history::{Item, ItemKind};
+use crate::storage::TabEdit;
+
+pub(super) enum Dialog {
+    Name { id: Option<i64>, text: String },
+    Text { id: Option<i64>, item: Item },
+    Pin { item: Item, name: String },
+    Delete(i64),
+}
+
+/// Plain arrows only; modified arrows remain text-editing commands.
+fn tab_step(key: egui::Key, modifiers: egui::Modifiers, rtl: bool) -> Option<isize> {
+    if modifiers != egui::Modifiers::NONE {
+        return None;
+    }
+    let step = match key {
+        egui::Key::ArrowLeft => -1,
+        egui::Key::ArrowRight => 1,
+        _ => return None,
+    };
+    Some(if rtl { -step } else { step })
+}
+
+fn destination(current: usize, count: usize, step: isize) -> usize {
+    current
+        .saturating_add_signed(step)
+        .min(count.saturating_sub(1))
+}
+
+impl CopyApp {
+    fn open_dialog(&mut self, dialog: Dialog) {
+        self.tab_dialog = Some(dialog);
+        self.focus_dialog = true;
+    }
+
+    pub(super) fn keys_owned_by_panel(&self) -> bool {
+        self.settings_popup.open || self.tab_dialog.is_some() || self.confirm_clear
+    }
+
+    fn select_tab(&mut self, tab: Option<i64>) {
+        if self.selected_tab != tab {
+            self.selected_tab = tab;
+            self.selected = 0;
+            self.scroll_to_selected = true;
+            self.scroll_to_tab = true;
+            self.confirm_clear = false;
+        }
+    }
+
+    pub(super) fn handle_tab_keys(&mut self, ctx: &egui::Context) {
+        if self.keys_owned_by_panel() {
+            return;
+        }
+        let mut steps = Vec::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                if let egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } = event
+                {
+                    if let Some(step) = tab_step(*key, *modifiers, i18n::is_rtl()) {
+                        steps.push(step);
+                        return false;
+                    }
+                }
+                true
+            });
+        });
+        let ids: Vec<_> = std::iter::once(None)
+            .chain(self.history.lock_safe().tabs.iter().map(|t| Some(t.id)))
+            .collect();
+        let mut pos = ids
+            .iter()
+            .position(|id| *id == self.selected_tab)
+            .unwrap_or(0);
+        for step in steps {
+            pos = destination(pos, ids.len(), step);
+        }
+        self.select_tab(ids[pos]);
+    }
+
+    pub(super) fn edit_tab(&mut self, edit: TabEdit) -> bool {
+        let result = self.history.lock_safe().edit_tab(edit);
+        match result {
+            Ok(()) => {
+                self.prune_thumbs();
+                true
+            }
+            Err(error) => {
+                self.notify_error(t!("tabs.save_failed", error = error));
+                false
+            }
+        }
+    }
+
+    pub(super) fn tabs_ui(&mut self, ui: &mut Ui, p: &Palette) {
+        self.tabs_ui_with_direction(ui, p, i18n::is_rtl());
+    }
+
+    fn tabs_ui_with_direction(
+        &mut self,
+        ui: &mut Ui,
+        p: &Palette,
+        rtl: bool,
+    ) -> (egui::Rect, egui::Rect) {
+        let tabs: Vec<_> = std::iter::once((None, t!("tabs.main").to_string()))
+            .chain(
+                self.history
+                    .lock_safe()
+                    .tabs
+                    .iter()
+                    .map(|t| (Some(t.id), t.name.clone())),
+            )
+            .collect();
+        let content_width = tabs
+            .iter()
+            .map(|(_, name)| {
+                let job = widgets::bidi_job(&history::preview(name, 24), 12.5, p.text);
+                ui.fonts_mut(|f| f.layout_job(job)).size().x
+                    + 2.0 * ui.spacing().button_padding.x
+                    + ui.spacing().item_spacing.x
+            })
+            .sum::<f32>()
+            + 40.0;
+        let width = content_width.max(ui.available_width());
+        let mut selected_rect = egui::Rect::NOTHING;
+        let shown = egui::ScrollArea::horizontal()
+            .id_salt("pinned-tabs")
+            .animated(false)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                // Positive content coordinates in both directions: RTL overflow must
+                // extend to the right too, otherwise ScrollArea cannot reach it.
+                let layout = if rtl {
+                    egui::Layout::right_to_left(egui::Align::Center)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, ui.spacing().interact_size.y),
+                    layout,
+                    |ui| {
+                        for (id, name) in tabs {
+                            let label = history::preview(&name, 24);
+                            let response = ui
+                                .selectable_label(self.selected_tab == id, wt(&label, 12.5, p.text))
+                                .on_hover_text(wt(&name, 12.5, p.text));
+                            if response.clicked() {
+                                self.select_tab(id);
+                            }
+                            if self.selected_tab == id {
+                                selected_rect = response.rect;
+                            }
+                            if self.scroll_to_tab && self.selected_tab == id {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        }
+                        self.add_tab_button(ui, p);
+                    },
+                );
+            });
+        self.scroll_to_tab = false;
+        if let Some(id) = self.selected_tab {
+            hwrap(ui, |ui| {
+                if ghost_button(ui, t!("tabs.new_text"), p.accent, p).clicked() {
+                    self.open_text_dialog(None);
+                }
+                if ghost_button(ui, t!("tabs.rename"), p.text_muted, p).clicked() {
+                    let text = self
+                        .history
+                        .lock_safe()
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_default();
+                    self.open_dialog(Dialog::Name { id: Some(id), text });
+                }
+                if ghost_button(ui, t!("tabs.delete"), p.danger, p).clicked() {
+                    self.open_dialog(Dialog::Delete(id));
+                }
+            });
+        }
+        ui.add_space(4.0);
+        (shown.inner_rect, selected_rect)
+    }
+
+    fn add_tab_button(&mut self, ui: &mut Ui, p: &Palette) {
+        if ghost_button(ui, "+", p.text_muted, p)
+            .on_hover_text(wt(t!("tabs.add"), 12.5, p.text))
+            .clicked()
+        {
+            self.open_dialog(Dialog::Name {
+                id: None,
+                text: String::new(),
+            });
+        }
+    }
+
+    pub(super) fn open_pin_dialog(&mut self, index: usize) {
+        let item = self.history.lock_safe().tab_item(None, index).cloned();
+        if let Some(item) = item {
+            self.open_dialog(Dialog::Pin {
+                item,
+                name: String::new(),
+            });
+        }
+    }
+
+    pub(super) fn open_text_dialog(&mut self, index: Option<usize>) {
+        let Some(tab) = self.selected_tab else { return };
+        let h = self.history.lock_safe();
+        let (id, item) = match index {
+            Some(index) => {
+                let Some(item) = h.tab_item(Some(tab), index).cloned() else {
+                    return;
+                };
+                if item.kind != ItemKind::Text {
+                    return;
+                }
+                (h.pinned_id(tab, index), item)
+            }
+            None => (None, Item::text("", history::now_secs(), false)),
+        };
+        drop(h);
+        self.open_dialog(Dialog::Text { id, item });
+    }
+
+    pub(super) fn tab_dialog_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(mut dialog) = self.tab_dialog.take() else {
+            return;
+        };
+        let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let focus = std::mem::take(&mut self.focus_dialog);
+        let alignment = if i18n::is_rtl() {
+            Align2::RIGHT_TOP
+        } else {
+            Align2::LEFT_TOP
+        };
+        let title = match &dialog {
+            Dialog::Name { id: None, .. } => t!("tabs.add"),
+            Dialog::Name { .. } => t!("tabs.rename"),
+            Dialog::Text { .. } => t!("tabs.edit"),
+            Dialog::Pin { .. } => t!("tabs.pin"),
+            Dialog::Delete(_) => t!("tabs.delete"),
+        };
+        egui::Modal::new(egui::Id::unique("tab-editor")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(200.0, 420.0));
+            ui.with_layout(widgets::column(), |ui| {
+                ui.label(wt(title, 18.0, p.text));
+                ui.add_space(8.0);
+                match &mut dialog {
+                    Dialog::Name { id, text } => {
+                        ui.label(wt(t!("tabs.name"), 13.0, p.text));
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(text)
+                                .align(alignment)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if focus {
+                            edit.request_focus();
+                        }
+                        hstack(ui, |ui| {
+                            if ui
+                                .add_enabled(
+                                    !text.trim().is_empty(),
+                                    egui::Button::new(wt(t!("tabs.save"), 13.0, p.text)),
+                                )
+                                .clicked()
+                            {
+                                let edit = match id {
+                                    Some(id) => TabEdit::Rename(*id, text.trim().into()),
+                                    None => TabEdit::Add(text.trim().into()),
+                                };
+                                if self.edit_tab(edit) {
+                                    if id.is_none() {
+                                        let last =
+                                            self.history.lock_safe().tabs.last().map(|t| t.id);
+                                        self.select_tab(last);
+                                    }
+                                    close = true;
+                                }
+                            }
+                        });
+                    }
+                    Dialog::Text { id, item } => {
+                        egui::ScrollArea::vertical()
+                            .max_height((ctx.content_rect().height() - 190.0).clamp(60.0, 240.0))
+                            .show(ui, |ui| {
+                                let edit = ui.add(
+                                    egui::TextEdit::multiline(&mut item.text)
+                                        .align(alignment)
+                                        .desired_rows(8)
+                                        .desired_width(f32::INFINITY)
+                                        .password(item.sensitive),
+                                );
+                                if focus {
+                                    edit.request_focus();
+                                }
+                            });
+                        ui.checkbox(&mut item.sensitive, wt(t!("row.password"), 13.0, p.text));
+                        if ui
+                            .add_enabled(
+                                !item.text.trim().is_empty(),
+                                egui::Button::new(wt(t!("tabs.save"), 13.0, p.text)),
+                            )
+                            .clicked()
+                        {
+                            let mut saved = item.clone();
+                            // Typed secrets follow detection, but are never silently discarded.
+                            saved.sensitive |= self.settings.detect_passwords
+                                && crate::pasteboard::looks_like_password(&saved.text);
+                            let edit = match id {
+                                Some(id) => TabEdit::UpdateItem(*id, saved),
+                                None => TabEdit::Pin(self.selected_tab.unwrap(), saved),
+                            };
+                            close = self.edit_tab(edit);
+                        }
+                    }
+                    Dialog::Pin { item, name } => {
+                        let tabs: Vec<_> = self
+                            .history
+                            .lock_safe()
+                            .tabs
+                            .iter()
+                            .map(|t| (t.id, t.name.clone()))
+                            .collect();
+                        egui::ScrollArea::vertical()
+                            .max_height((ctx.content_rect().height() - 220.0).clamp(60.0, 200.0))
+                            .show(ui, |ui| {
+                                for (id, name) in tabs {
+                                    if ui
+                                        .button(wt(&history::preview(&name, 36), 13.0, p.text))
+                                        .clicked()
+                                    {
+                                        close = self.edit_tab(TabEdit::Pin(id, item.clone()));
+                                    }
+                                }
+                            });
+                        ui.label(wt(t!("tabs.name"), 13.0, p.text));
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(name)
+                                .align(alignment)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if focus {
+                            edit.request_focus();
+                        }
+                        if ui
+                            .add_enabled(
+                                !name.trim().is_empty(),
+                                egui::Button::new(wt(t!("tabs.add"), 13.0, p.text)),
+                            )
+                            .clicked()
+                            && self.edit_tab(TabEdit::Add(name.trim().into()))
+                        {
+                            name.clear();
+                        }
+                    }
+                    Dialog::Delete(id) => {
+                        widgets::paragraph(ui, t!("tabs.delete_confirm"), 14.0, p.text);
+                        if ui.button(wt(t!("tabs.delete"), 13.0, p.danger)).clicked()
+                            && self.edit_tab(TabEdit::Delete(*id))
+                        {
+                            self.select_tab(None);
+                            close = true;
+                        }
+                    }
+                }
+                if ui
+                    .button(wt(t!("footer.cancel"), 13.0, p.text_muted))
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+        if !close {
+            self.tab_dialog = Some(dialog);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app() -> CopyApp {
+        let mut history = History::default();
+        history.push("main searchable".into());
+        history.tabs = vec![
+            crate::storage::Tab {
+                id: 1,
+                name: "One".into(),
+                items: vec![crate::storage::PinnedItem {
+                    id: 1,
+                    item: Item::text("first searchable", 1, false),
+                }],
+            },
+            crate::storage::Tab {
+                id: 2,
+                name: "Two".into(),
+                items: vec![crate::storage::PinnedItem {
+                    id: 2,
+                    item: Item::text("second searchable", 1, false),
+                }],
+            },
+        ];
+        CopyApp {
+            history: Arc::new(Mutex::new(history)),
+            shared: clipboard::Shared::new(false, true, true),
+            clipboard: None,
+            query: "searchable".into(),
+            selected: 0,
+            selected_tab: None,
+            tab_dialog: None,
+            focus_dialog: false,
+            scroll_to_tab: false,
+            scroll_to_selected: false,
+            settings: Settings::default(),
+            thumbs: HashMap::new(),
+            confirm_clear: false,
+            open_settings_on_start: false,
+            settings_popup: Default::default(),
+            settings_tab: SettingsTab::General,
+            limits_draft: None,
+            last_expire: Instant::now(),
+            login_status: login_item::Status::Unavailable,
+            toast: None,
+            cache: None,
+            all_rows: None,
+            tray: None,
+            _hotkey: None,
+        }
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn many_long_tabs_scroll_selected_into_view_in_both_directions() {
+        for rtl in [false, true] {
+            let mut app = app();
+            app.history.lock_safe().tabs = (1..=40)
+                .map(|id| crate::storage::Tab {
+                    id,
+                    name: format!("Long tab name {id} — بريد إلكتروني تجريبي"),
+                    items: vec![],
+                })
+                .collect();
+            let ctx = egui::Context::default();
+            theme::install(&ctx, i18n::Lang::Ar);
+            for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                ctx.style_mut_of(theme, |s| s.animation_time = 0.0);
+            }
+            for selected in [None, Some(40), Some(1), None] {
+                app.select_tab(selected);
+                app.scroll_to_tab = true;
+                let mut bounds = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+                for _ in 0..4 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(380.0, 360.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let p = theme::palette_ctx(ui.ctx());
+                            bounds = app.tabs_ui_with_direction(ui, &p, rtl);
+                            assert!(
+                                ui.min_rect().width() <= 380.0,
+                                "bar must not grow the window"
+                            );
+                        },
+                    );
+                    out.textures_delta.clear();
+                }
+                assert!(
+                    bounds.0.expand(1.0).contains_rect(bounds.1),
+                    "rtl={rtl}, selected={selected:?}, viewport={:?}, selected rect={:?}",
+                    bounds.0,
+                    bounds.1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tab_switch_consumes_plain_arrows_before_search_and_resets_selection() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![key(egui::Key::ArrowRight, egui::Modifiers::NONE)],
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx();
+                app.selected = 9;
+                app.handle_tab_keys(ctx);
+                assert_eq!(app.selected_tab, Some(1));
+                assert_eq!(app.selected, 0);
+                assert_eq!(app.query, "searchable");
+                assert!(!ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)));
+            },
+        );
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![key(egui::Key::ArrowLeft, egui::Modifiers::ALT)],
+                ..Default::default()
+            },
+            |ui| {
+                let ctx = ui.ctx();
+                app.handle_tab_keys(ctx);
+                assert_eq!(app.selected_tab, Some(1));
+                assert!(ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)));
+            },
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn dialog_and_settings_own_navigation_and_destructive_keys() {
+        for panel in 0..3 {
+            let mut app = app();
+            match panel {
+                0 => {
+                    app.tab_dialog = Some(Dialog::Name {
+                        id: None,
+                        text: String::new(),
+                    })
+                }
+                1 => {
+                    app.tab_dialog = Some(Dialog::Text {
+                        id: None,
+                        item: Item::default(),
+                    })
+                }
+                _ => app.settings_popup.open = true,
+            }
+            let rows = app.rows();
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                        key(egui::Key::ArrowRight, egui::Modifiers::NONE),
+                        key(egui::Key::Enter, egui::Modifiers::NONE),
+                        key(egui::Key::Escape, egui::Modifiers::NONE),
+                        key(egui::Key::Backspace, egui::Modifiers::COMMAND),
+                        key(egui::Key::L, egui::Modifiers::COMMAND),
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let ctx = ui.ctx();
+                    app.handle_tab_keys(ctx);
+                    let pending = app.handle_keys(ctx, &rows);
+                    assert_eq!(app.selected_tab, None);
+                    assert_eq!(app.query, "searchable");
+                    assert!(
+                        pending.copy.is_none()
+                            && pending.delete.is_none()
+                            && pending.toggle.is_none()
+                    );
+                    assert!(ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)));
+                    assert!(ctx.input(|i| i.key_pressed(egui::Key::Backspace)));
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn row_caches_are_scoped_to_the_selected_tab_even_with_matching_versions() {
+        let mut app = app();
+        let main = app.rows();
+        app.select_tab(Some(1));
+        let first = app.rows();
+        app.select_tab(Some(2));
+        let second = app.rows();
+        assert!(!Arc::ptr_eq(&main, &first));
+        assert!(!Arc::ptr_eq(&first, &second));
+        app.query = "first".into();
+        assert!(app.rows().is_empty());
+        app.select_tab(Some(1));
+        assert_eq!(app.rows().len(), 1);
+        app.history.lock_safe().push("new main copy".into());
+        assert_eq!(
+            app.rows().len(),
+            1,
+            "new copies do not enter the pinned tab"
+        );
+        assert_eq!(app.history.lock_safe().len(), 2);
+    }
+
+    #[test]
+    fn arrows_follow_display_order_without_wrapping() {
+        assert_eq!(
+            tab_step(egui::Key::ArrowLeft, egui::Modifiers::NONE, false),
+            Some(-1)
+        );
+        assert_eq!(
+            tab_step(egui::Key::ArrowLeft, egui::Modifiers::NONE, true),
+            Some(1)
+        );
+        assert_eq!(
+            tab_step(egui::Key::ArrowRight, egui::Modifiers::NONE, true),
+            Some(-1)
+        );
+        assert_eq!(
+            tab_step(egui::Key::ArrowRight, egui::Modifiers::ALT, false),
+            None
+        );
+        assert_eq!(
+            tab_step(egui::Key::ArrowLeft, egui::Modifiers::COMMAND, false),
+            None
+        );
+        assert_eq!(destination(0, 3, -1), 0);
+        assert_eq!(destination(2, 3, 1), 2);
+        assert_eq!(destination(1, 3, 1), 2);
+    }
+}

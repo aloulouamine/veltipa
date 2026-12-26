@@ -91,6 +91,8 @@ pub(super) enum RowAction {
     Copy,
     Delete,
     ToggleSensitive,
+    Pin,
+    Edit,
 }
 
 /// Dessine une ligne de l'historique façon « carte » : icône, aperçu, métadonnées.
@@ -103,6 +105,7 @@ pub(super) fn row_ui(
     scroll_to_selected: bool,
     now: u64,
     hist: &Mutex<History>,
+    tab: Option<i64>,
     p: &Palette,
 ) -> RowAction {
     let (rect, resp) = ui.allocate_exact_size(
@@ -190,7 +193,7 @@ pub(super) fn row_ui(
     };
 
     // Texte.
-    let max_w = (inner.right() - 72.0 - text_x).max(40.0);
+    let max_w = (inner.right() - 102.0 - text_x).max(40.0);
     let title = single_line(ui, &row.title, 14.0, p.text, max_w);
     let meta = single_line(ui, &meta_text(row, now), 11.5, p.text_faint, max_w);
     let total_h = title.size().y + 3.0 + meta.size().y;
@@ -212,6 +215,34 @@ pub(super) fn row_ui(
     let action_rect = m.rect(action_ltr);
     let mut action = RowAction::None;
     if hovered {
+        if tab.is_none() || row.item_kind == ItemKind::Text {
+            let rect = m.rect(action_ltr.translate(egui::vec2(-60.0, 0.0)));
+            let edit = ui
+                .interact(rect, resp.id.with("pin-edit"), Sense::click())
+                .on_hover_text(super::widgets::wt(
+                    if tab.is_none() {
+                        t!("tabs.pin")
+                    } else {
+                        t!("tabs.edit")
+                    },
+                    12.5,
+                    p.text,
+                ));
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                if tab.is_none() { "+" } else { "✎" },
+                FontId::proportional(17.0),
+                p.accent,
+            );
+            if edit.clicked() {
+                action = if tab.is_none() {
+                    RowAction::Pin
+                } else {
+                    RowAction::Edit
+                };
+            }
+        }
         let del = ui
             .interact(action_rect, resp.id.with("delete"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -285,7 +316,7 @@ pub(super) fn row_ui(
         let text = if row.sensitive {
             t!("row.hidden_password_tip").to_string()
         } else {
-            tooltip(hist, row.index)
+            tooltip(hist, tab, row.index)
         };
         let color = ui.visuals().text_color();
         super::widgets::paragraph(ui, &text, 12.5, color);
@@ -423,6 +454,12 @@ pub(super) fn image_hashes(history: &History) -> HashSet<&str> {
     history
         .items()
         .iter()
+        .chain(
+            history
+                .tabs
+                .iter()
+                .flat_map(|t| t.items.iter().map(|p| &p.item)),
+        )
         .filter(|i| i.kind == ItemKind::Image)
         .map(|i| i.text.as_str())
         .collect()
@@ -515,10 +552,9 @@ fn meta_text(row: &Row, now: u64) -> String {
 }
 
 /// Texte complet (tronqué) affiché au survol d'un élément.
-fn tooltip(history: &Mutex<History>, index: usize) -> String {
+fn tooltip(history: &Mutex<History>, tab: Option<i64>, index: usize) -> String {
     let h = history.lock_safe();
-    h.items()
-        .get(index)
+    h.tab_item(tab, index)
         .map(|it| {
             let mut s: String = it.text.chars().take(TOOLTIP_CHARS).collect();
             if it.text.chars().nth(TOOLTIP_CHARS).is_some() {
@@ -619,5 +655,16 @@ mod tests {
         let pos = h.items().iter().position(|i| i.text == "aaa").unwrap();
         h.remove(pos);
         assert_eq!(image_hashes(&h), HashSet::from(["bbb"]));
+        h.tabs.push(crate::storage::Tab {
+            id: 1,
+            name: "Pins".into(),
+            items: vec![crate::storage::PinnedItem {
+                id: 1,
+                item: img("aaa"),
+            }],
+        });
+        assert_eq!(image_hashes(&h), HashSet::from(["aaa", "bbb"]));
+        h.clear();
+        assert_eq!(image_hashes(&h), HashSet::from(["aaa"]));
     }
 }

@@ -29,7 +29,31 @@ enum Cmd {
     Upsert(Item),
     Delete(Item),
     Clear,
+    Tabs(Option<TabEdit>, Sender<Result<Vec<Tab>, String>>),
+    CleanupImage(String),
     Shutdown(Sender<()>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Tab {
+    pub id: i64,
+    pub name: String,
+    pub items: Vec<PinnedItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PinnedItem {
+    pub id: i64,
+    pub item: Item,
+}
+
+pub enum TabEdit {
+    Add(String),
+    Rename(i64, String),
+    Delete(i64),
+    Pin(i64, Item),
+    UpdateItem(i64, Item),
+    DeleteItem(i64),
 }
 
 /// Poignée vers le thread de la base. Clonable, envoi non bloquant.
@@ -56,6 +80,19 @@ pub fn encryption_error() -> Option<String> {
 }
 
 impl Store {
+    /// Acknowledged writes: a failed pin must never look successfully saved.
+    pub fn tabs(&self, edit: Option<TabEdit>) -> Result<Vec<Tab>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Cmd::Tabs(edit, tx))
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
+    }
+
+    pub fn cleanup_image(&self, hash: &str) {
+        self.send(Cmd::CleanupImage(hash.into()));
+    }
+
     /// Ouvre (ou crée) la base, importe l'ancien `history.json` s'il existe et
     /// renvoie les éléments (déchiffrés), du plus récent au plus ancien.
     pub fn open(
@@ -171,20 +208,52 @@ fn worker(
             Cmd::Upsert(item) => rt.block_on(db.upsert(&item)),
             Cmd::Delete(item) => {
                 let r = rt.block_on(db.delete(&item));
-                if item.kind == ItemKind::Image {
+                if r.is_ok() && item.kind == ItemKind::Image {
                     if let Some(dir) = &images_dir {
-                        crate::media::remove(dir, &item.text);
+                        let _ = rt.block_on(db.cleanup_image(dir, &item.text));
                     }
                 }
                 r
             }
             Cmd::Clear => {
+                let hashes = rt.block_on(db.image_hashes());
                 let r = rt.block_on(db.exec("DELETE FROM items"));
-                if let Some(dir) = &images_dir {
-                    crate::media::remove_all(dir);
+                if r.is_ok() {
+                    if let (Some(dir), Ok(hashes)) = (&images_dir, hashes) {
+                        for hash in hashes {
+                            let _ = rt.block_on(db.cleanup_image(dir, &hash));
+                        }
+                    }
                 }
                 r
             }
+            Cmd::Tabs(edit, ack) => {
+                let result = rt.block_on(async {
+                    if let Some(edit) = edit {
+                        let hashes = db.image_hashes().await?;
+                        // The chooser may outlive the history entry (expiry/eviction).
+                        // Do not save an image whose last owner already released it.
+                        if let TabEdit::Pin(_, item) = &edit {
+                            if item.kind == ItemKind::Image && !hashes.contains(&item.text) {
+                                return Err(t!("row.missing").into());
+                            }
+                        }
+                        db.edit_tab(edit).await?;
+                        if let Some(dir) = &images_dir {
+                            for hash in hashes {
+                                db.cleanup_image(dir, &hash).await?;
+                            }
+                        }
+                    }
+                    db.tabs().await
+                });
+                let _ = ack.send(result);
+                Ok(())
+            }
+            Cmd::CleanupImage(hash) => match &images_dir {
+                Some(dir) => rt.block_on(db.cleanup_image(dir, &hash)),
+                None => Ok(()),
+            },
             Cmd::Shutdown(ack) => {
                 shutdown_ack = Some(ack);
                 break;
@@ -252,6 +321,17 @@ impl Db {
             .await?;
         db.add_column_if_missing("meta", "TEXT NOT NULL DEFAULT ''")
             .await?;
+        db.exec("CREATE TABLE IF NOT EXISTS tabs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)").await?;
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS pinned_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, tab_id INTEGER NOT NULL,
+            text TEXT NOT NULL, copied_at INTEGER NOT NULL,
+            sensitive INTEGER NOT NULL, kind TEXT NOT NULL, meta TEXT NOT NULL
+        )",
+        )
+        .await?;
+        db.exec("CREATE INDEX IF NOT EXISTS pinned_items_tab ON pinned_items (tab_id, id)")
+            .await?;
         Ok(db)
     }
 
@@ -265,8 +345,9 @@ impl Db {
 
     async fn has_encrypted_rows(&self) -> Result<bool, String> {
         let sql = format!(
-            "SELECT 1 FROM items WHERE substr(text, 1, {}) = ?1 LIMIT 1",
-            crypto::PREFIX.len()
+            "SELECT 1 FROM (SELECT text FROM items UNION ALL SELECT text FROM pinned_items)
+             WHERE substr(text, 1, {}) = ?1 LIMIT 1",
+            crypto::PREFIX.len(),
         );
         let mut rows = self
             .conn
@@ -274,6 +355,185 @@ impl Db {
             .await
             .map_err(|e| e.to_string())?;
         Ok(rows.next().await.map_err(|e| e.to_string())?.is_some())
+    }
+
+    async fn image_hashes(&self) -> Result<Vec<String>, String> {
+        let mut rows = self.conn.query(
+            "SELECT text FROM items WHERE kind = 'image' UNION SELECT text FROM pinned_items WHERE kind = 'image'", ()
+        ).await.map_err(|e| e.to_string())?;
+        let mut hashes = Vec::new();
+        while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+            if let Ok(turso::Value::Text(hash)) = row.get_value(0) {
+                hashes.push(hash);
+            }
+        }
+        Ok(hashes)
+    }
+
+    async fn cleanup_image(&self, dir: &Path, hash: &str) -> Result<(), String> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT 1 FROM items WHERE kind = 'image' AND text = ?1
+             UNION ALL SELECT 1 FROM pinned_items WHERE kind = 'image' AND text = ?1 LIMIT 1",
+                [hash],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if rows.next().await.map_err(|e| e.to_string())?.is_none() {
+            crate::media::remove(dir, hash);
+        }
+        Ok(())
+    }
+
+    async fn tabs(&mut self) -> Result<Vec<Tab>, String> {
+        let mut rows = self
+            .conn
+            .query("SELECT id, name FROM tabs ORDER BY id", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tabs = Vec::new();
+        while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+            if let (Ok(turso::Value::Integer(id)), Ok(turso::Value::Text(name))) =
+                (row.get_value(0), row.get_value(1))
+            {
+                tabs.push(Tab {
+                    id,
+                    name,
+                    items: Vec::new(),
+                });
+            }
+        }
+        drop(rows);
+        for tab in &mut tabs {
+            let mut rows = self.conn.query(
+                &format!("SELECT id, text, copied_at, sensitive, kind, meta FROM pinned_items WHERE tab_id = {} ORDER BY id", tab.id), ()
+            ).await.map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+                let int = |i| match row.get_value(i) {
+                    Ok(turso::Value::Integer(v)) => v,
+                    _ => 0,
+                };
+                let text = |i| match row.get_value(i) {
+                    Ok(turso::Value::Text(v)) => v,
+                    _ => String::new(),
+                };
+                let stored = text(1);
+                let plain = if crypto::is_encrypted(&stored) {
+                    match self.cipher().and_then(|c| c.decrypt(&stored)) {
+                        Ok(plain) => plain,
+                        Err(_) => continue, // Keep inaccessible rows on disk.
+                    }
+                } else {
+                    stored
+                };
+                tab.items.push(PinnedItem {
+                    id: int(0),
+                    item: Item {
+                        text: plain,
+                        copied_at: int(2).max(0) as u64,
+                        sensitive: int(3) != 0,
+                        kind: ItemKind::parse(&text(4)),
+                        meta: text(5),
+                        ..Default::default()
+                    },
+                });
+            }
+        }
+        Ok(tabs)
+    }
+
+    async fn write_pin(&mut self, tab: i64, id: Option<i64>, item: &Item) -> Result<(), String> {
+        let stored = if item.sensitive {
+            self.cipher()?.encrypt(&item.text)?
+        } else {
+            item.text.clone()
+        };
+        let sql = match id {
+            Some(id) => format!("UPDATE pinned_items SET text = ?1, copied_at = {}, sensitive = {}, kind = ?2, meta = ?3 WHERE id = {id}", item.copied_at, i32::from(item.sensitive)),
+            None => format!("INSERT INTO pinned_items (tab_id, text, copied_at, sensitive, kind, meta) VALUES ({tab}, ?1, {}, {}, ?2, ?3)", item.copied_at, i32::from(item.sensitive)),
+        };
+        self.conn
+            .execute(
+                &sql,
+                [stored.as_str(), item.kind.as_str(), item.meta.as_str()],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    async fn edit_tab(&mut self, edit: TabEdit) -> Result<(), String> {
+        match edit {
+            TabEdit::Add(name) | TabEdit::Rename(_, name) if name.trim().is_empty() => {
+                Err("empty tab name".into())
+            }
+            TabEdit::Add(name) => {
+                self.conn
+                    .execute("INSERT INTO tabs (name) VALUES (?1)", [name])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            TabEdit::Rename(id, name) => {
+                self.conn
+                    .execute(
+                        &format!("UPDATE tabs SET name = ?1 WHERE id = {id}"),
+                        [name],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            TabEdit::Delete(id) => {
+                self.exec("BEGIN").await?;
+                let result = async {
+                    self.exec(&format!("DELETE FROM pinned_items WHERE tab_id = {id}"))
+                        .await?;
+                    self.exec(&format!("DELETE FROM tabs WHERE id = {id}"))
+                        .await
+                }
+                .await;
+                self.exec(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+                    .await?;
+                result
+            }
+            TabEdit::Pin(tab_id, mut item) => {
+                let tabs = self.tabs().await?;
+                let tab = tabs.iter().find(|t| t.id == tab_id).ok_or("missing tab")?;
+                if let Some(old) = tab
+                    .items
+                    .iter()
+                    .find(|p| p.item.kind == item.kind && p.item.text == item.text)
+                {
+                    if item.sensitive && !old.item.sensitive {
+                        item.copied_at = old.item.copied_at;
+                        self.write_pin(tab_id, Some(old.id), &item).await?;
+                    }
+                    return Ok(());
+                }
+                self.write_pin(tab_id, None, &item).await
+            }
+            TabEdit::UpdateItem(id, item) => {
+                let tabs = self.tabs().await?;
+                let tab = tabs
+                    .iter()
+                    .find(|t| t.items.iter().any(|p| p.id == id))
+                    .ok_or("missing item")?;
+                if tab
+                    .items
+                    .iter()
+                    .any(|p| p.id != id && p.item.kind == item.kind && p.item.text == item.text)
+                {
+                    return Err(t!("tabs.duplicate").into());
+                }
+                self.write_pin(tab.id, Some(id), &item).await
+            }
+            TabEdit::DeleteItem(id) => {
+                self.exec(&format!("DELETE FROM pinned_items WHERE id = {id}"))
+                    .await
+            }
+        }
     }
 
     /// Bases créées par une version antérieure : ajoute la colonne manquante.
@@ -522,6 +782,187 @@ impl Db {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pinned_tabs_persist_in_insertion_order_and_do_not_change_history() {
+        let k = crypto::generate_key();
+        let dir = temp_dir("tabs-roundtrip");
+        let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+        store.upsert(&item("history", 10));
+        let a = store.tabs(Some(TabEdit::Add("Emails".into()))).unwrap()[0].id;
+        let b = store.tabs(Some(TabEdit::Add("Templates".into()))).unwrap()[1].id;
+        store
+            .tabs(Some(TabEdit::Pin(a, item("a@example.test", 1))))
+            .unwrap();
+        store
+            .tabs(Some(TabEdit::Pin(a, item("line one\nline two\n", 2))))
+            .unwrap();
+        store
+            .tabs(Some(TabEdit::Pin(a, item("a@example.test", 3))))
+            .unwrap();
+        store
+            .tabs(Some(TabEdit::Pin(b, item("a@example.test", 4))))
+            .unwrap();
+        let tabs = store.tabs(None).unwrap();
+        assert_eq!(tabs[0].items.len(), 2);
+        assert_eq!(
+            tabs[0].items[0].item.copied_at, 1,
+            "duplicate preserves order"
+        );
+        let id = tabs[0].items[1].id;
+        store
+            .tabs(Some(TabEdit::UpdateItem(id, item("edited\n\nlast\n", 2))))
+            .unwrap();
+        assert!(store
+            .tabs(Some(TabEdit::UpdateItem(id, item("a@example.test", 2))))
+            .is_err());
+        store
+            .tabs(Some(TabEdit::Rename(a, "Renamed".into())))
+            .unwrap();
+        assert!(store.close(Duration::from_secs(5)));
+        let (store, history) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+        assert_eq!(history, vec![item("history", 10)]);
+        let tabs = store.tabs(None).unwrap();
+        assert_eq!(
+            tabs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["Renamed", "Templates"]
+        );
+        assert_eq!(tabs[0].items[1].id, id);
+        assert_eq!(tabs[0].items[1].item.text, "edited\n\nlast\n");
+        store.tabs(Some(TabEdit::Delete(a))).unwrap();
+        store
+            .tabs(Some(TabEdit::DeleteItem(tabs[1].items[0].id)))
+            .unwrap();
+        assert!(store.close(Duration::from_secs(5)));
+        let (store, _) = Store::open(path, None, None, keys(k)).unwrap();
+        let tabs = store.tabs(None).unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, b);
+        assert!(tabs[0].items.is_empty());
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_secrets_are_acknowledged_encrypted_and_survive_history_cleanup() {
+        use crate::history::{History, Limits};
+        let k = crypto::generate_key();
+        let dir = temp_dir("tabs-secrets");
+        let path = dir.join("h.db");
+        let pw = "Pinned-Unique-Secret-73";
+        let (store, _) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+        let tab = store.tabs(Some(TabEdit::Add("Private".into()))).unwrap()[0].id;
+        store.tabs(Some(TabEdit::Pin(tab, secret(pw, 1)))).unwrap();
+        store.tabs(Some(TabEdit::Pin(tab, item(pw, 9)))).unwrap();
+        store
+            .tabs(Some(TabEdit::Pin(
+                tab,
+                item("very long\npublic template\n", 1),
+            )))
+            .unwrap();
+        let mut h = History::with_store(store.clone(), vec![secret("other password", 1)]);
+        assert_eq!(h.search_tab(Some(tab), "Pinned").len(), 0);
+        assert_eq!(h.search_tab(Some(tab), "PUBLIC"), vec![1]);
+        assert_eq!(h.search("public"), Vec::<usize>::new());
+        assert_eq!(h.search_tab(Some(tab), "").len(), 2);
+        assert_eq!(h.remove_sensitive(), 1);
+        h.push_item(item("Xk9#mL2$pQ8!vR", 1));
+        assert_eq!(h.reclassify_probable_passwords(false), 1);
+        h.set_limits(
+            Limits {
+                max_items: 1,
+                max_images: 0,
+                max_text_bytes: 1,
+                max_total_bytes: 1,
+                retention_days: 1,
+            },
+            1_000_000,
+        );
+        assert_eq!(h.would_remove(Limits::default(), 1_000_000), 0);
+        h.expire(1_000_000);
+        h.clear();
+        assert_eq!(h.tabs[0].items.len(), 2);
+        assert!(store.close(Duration::from_secs(5)));
+        assert!(!contains(&file_bytes(&path), pw));
+        assert!(
+            encrypted_rows_in(&path),
+            "encrypted pinned rows count without history"
+        );
+        let (store, items) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+        assert!(items.is_empty());
+        assert_eq!(store.tabs(None).unwrap()[0].items[0].item.text, pw);
+        store.close(Duration::from_secs(5));
+
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            None,
+            Box::new(|| Err("test: no key".into())),
+        )
+        .unwrap();
+        assert!(store
+            .tabs(Some(TabEdit::Pin(
+                tab,
+                secret("Never-Persist-Secret-91", 3)
+            )))
+            .is_err());
+        // A missing key must not remove the inaccessible pinned secret.
+        store.clear();
+        store.close(Duration::from_secs(5));
+        assert!(!contains(&file_bytes(&path), "Never-Persist-Secret-91"));
+        let (store, _) = Store::open(path, None, None, keys(k)).unwrap();
+        assert_eq!(store.tabs(None).unwrap()[0].items.len(), 2);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shared_images_live_until_the_last_history_or_tab_reference_is_removed() {
+        let k = crypto::generate_key();
+        let dir = temp_dir("tabs-images");
+        let images = dir.join("images");
+        let path = dir.join("h.db");
+        let saved =
+            crate::media::save_rgba(&images, 4, 4, vec![255; 64], &Cipher::new(&k)).unwrap();
+        let image = Item {
+            text: saved.hash.clone(),
+            kind: ItemKind::Image,
+            ..Default::default()
+        };
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
+        let a = store.tabs(Some(TabEdit::Add("A".into()))).unwrap()[0].id;
+        let b = store.tabs(Some(TabEdit::Add("B".into()))).unwrap()[1].id;
+        store.upsert(&image);
+        store.tabs(Some(TabEdit::Pin(a, image.clone()))).unwrap();
+        store.tabs(Some(TabEdit::Pin(b, image.clone()))).unwrap();
+        store.delete(&image);
+        store.clear();
+        store.cleanup_image(&saved.hash); // encoder's orphan cleanup uses the same ownership check
+        store.tabs(None).unwrap(); // barrier
+        let full = crate::media::full_path(&images, &saved.hash);
+        assert!(full.exists());
+        assert!(crate::media::load_rgba(
+            &images,
+            &saved.hash,
+            crate::media::Variant::Thumb,
+            &Cipher::new(&k)
+        )
+        .is_ok());
+        store.close(Duration::from_secs(5));
+        let (store, history) = Store::open(path, None, Some(images), keys(k)).unwrap();
+        assert!(history.is_empty());
+        store.tabs(Some(TabEdit::Delete(a))).unwrap();
+        assert!(full.exists(), "second tab owns the file");
+        store.upsert(&image);
+        store.tabs(Some(TabEdit::Delete(b))).unwrap();
+        assert!(full.exists(), "history owns the file");
+        store.delete(&image);
+        store.tabs(None).unwrap();
+        assert!(!full.exists(), "last reference releases the file");
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn keys(k: Key) -> KeyProvider {
         Box::new(move || Ok(k))
     }
@@ -648,11 +1089,18 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "ancien");
         assert!(!items[0].sensitive);
+        let tabs = store
+            .tabs(Some(TabEdit::Add("Migrated database tab".into())))
+            .unwrap();
+        store
+            .tabs(Some(TabEdit::Pin(tabs[0].id, item("persistent pin", 1))))
+            .unwrap();
         store.upsert(&Item::text("nouveau", 6, true));
         assert!(store.close(Duration::from_secs(5)));
         let (store, items) = Store::open(db, None, None, keys(k)).unwrap();
         store.close(Duration::from_secs(5));
         assert!(items[0].sensitive);
+        // Tab tables were added without touching the old history schema or rows.
         let _ = std::fs::remove_dir_all(dir);
     }
 

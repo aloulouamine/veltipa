@@ -303,6 +303,7 @@ pub fn remove(dir: &Path, hash: &str) {
 }
 
 /// Supprime toutes les images.
+#[cfg(test)]
 pub fn remove_all(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {

@@ -469,6 +469,10 @@ mod tests {
 
     fn app() -> CopyApp {
         CopyApp {
+            selected_tab: None,
+            tab_dialog: None,
+            focus_dialog: false,
+            scroll_to_tab: false,
             history: Arc::new(Mutex::new(history::History::default())),
             shared: clipboard::Shared::new(false, false, false),
             clipboard: None,
