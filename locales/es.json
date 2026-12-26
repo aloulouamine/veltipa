@@ -15,6 +15,7 @@
   "tabs.unavailable": "Base de datos no disponible",
   "tabs.save_failed": "No se ha guardado: {error}",
   "tabs.locked": "Elementos bloqueados que no se pueden descifrar: {n}",
+  "tabs.mark_text_only": "Aquí solo un texto puede ser contraseña",
   "app.title": "Portapapeles",
   "search.hint": "Buscar en el historial…",
   "footer.pause": "Pausa",

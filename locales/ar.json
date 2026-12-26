@@ -15,6 +15,7 @@
   "tabs.unavailable": "قاعدة البيانات غير متاحة",
   "tabs.save_failed": "لم يُحفظ: {error}",
   "tabs.locked": "عناصر مقفلة يتعذّر فك تشفيرها: {n}",
+  "tabs.mark_text_only": "هنا يمكن تعليم النصوص فقط ككلمة سر",
   "app.title": "الحافظة",
   "search.hint": "ابحث في السجل…",
   "footer.pause": "إيقاف مؤقت",

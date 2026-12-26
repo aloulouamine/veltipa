@@ -15,6 +15,7 @@
   "tabs.unavailable": "데이터베이스를 사용할 수 없습니다",
   "tabs.save_failed": "저장되지 않음: {error}",
   "tabs.locked": "복호화할 수 없는 잠긴 항목: {n}",
+  "tabs.mark_text_only": "여기서는 텍스트만 암호로 표시할 수 있습니다",
   "app.title": "클립보드",
   "search.hint": "기록 검색…",
   "footer.pause": "일시 정지",

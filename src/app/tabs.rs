@@ -265,6 +265,7 @@ impl CopyApp {
         let title = match &dialog {
             Dialog::Name { id: None, .. } => t!("tabs.add"),
             Dialog::Name { .. } => t!("tabs.rename"),
+            Dialog::Text { id: None, .. } => t!("tabs.new_text"),
             Dialog::Text { .. } => t!("tabs.edit"),
             Dialog::Pin { .. } => t!("tabs.pin"),
             Dialog::Delete(_) => t!("tabs.delete"),
@@ -729,6 +730,117 @@ mod tests {
         assert!(app.tab_dialog.is_none(), "saved");
         assert_eq!(saved(&app).text.len(), "Ticket-2026-Alpha9".len());
         assert!(!saved(&app).sensitive);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_error_is_painted_above_every_open_dialog() {
+        let text = |id| Dialog::Text {
+            id,
+            item: Item::text("typed", 1, false),
+            detect: false,
+        };
+        let name = |id| Dialog::Name {
+            id,
+            text: "typed".into(),
+        };
+        let pin = Dialog::Pin {
+            item: Item::text("typed", 1, false),
+            name: String::new(),
+        };
+        for (dialog, title) in [
+            (name(None), t!("tabs.add")),
+            (name(Some(1)), t!("tabs.rename")),
+            (text(None), t!("tabs.new_text")),
+            (text(Some(1)), t!("tabs.edit")),
+            (pin, t!("tabs.pin")),
+            (Dialog::Delete(1), t!("tabs.delete")),
+        ] {
+            let mut app = app();
+            app.tab_dialog = Some(dialog);
+            assert!(!app.edit_tab(TabEdit::Add("No database".into())));
+            let error = app.toast.as_ref().unwrap().message.clone();
+            let ctx = egui::Context::default();
+            theme::install(&ctx, i18n::Lang::En);
+            let mut painted = Vec::new();
+            for _ in 0..4 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(380.0, 360.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let p = theme::palette_ctx(ui.ctx());
+                        app.show_toast(ui.ctx(), &p);
+                        app.tab_dialog_ui(ui.ctx(), &p);
+                    },
+                );
+                output.textures_delta.clear();
+                painted = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            let at = |wanted: &str| painted.iter().rposition(|t| t == wanted);
+            let (title_at, error_at) = (at(title), at(&error));
+            assert!(title_at.is_some(), "{title}: {painted:?}");
+            assert_eq!(error_at, Some(painted.len() - 1), "{title}: {painted:?}");
+        }
+    }
+
+    #[test]
+    fn pinned_files_and_images_can_be_unmarked_but_not_marked() {
+        let dir = std::env::temp_dir().join(format!("veltipa-pinned-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let k = crate::crypto::generate_key();
+        let (store, _) =
+            crate::storage::Store::open(dir.join("h.db"), None, None, Box::new(move || Ok(k)))
+                .unwrap();
+        let mut app = app();
+        app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![])));
+        assert!(app.edit_tab(TabEdit::Add("Pins".into())));
+        let tab = app.history.lock_safe().tabs[0].id;
+        app.select_tab(Some(tab));
+        let image = Item {
+            text: "abc".into(),
+            kind: ItemKind::Image,
+            sensitive: true,
+            ..Default::default()
+        };
+        store.upsert(&image);
+        let files = Item {
+            text: "/tmp/report.pdf".into(),
+            kind: ItemKind::Files,
+            ..image.clone()
+        };
+        for item in [image, files, Item::text("typed", 1, true)] {
+            assert!(app.edit_tab(TabEdit::Pin(tab, item)));
+        }
+        let marked = |app: &CopyApp| -> Vec<bool> {
+            let h = app.history.lock_safe();
+            h.tab_items(Some(tab)).iter().map(|i| i.sensitive).collect()
+        };
+        assert_eq!(marked(&app), [true, true, true]);
+        for index in 0..3 {
+            app.toggle_sensitive(index);
+        }
+        assert_eq!(marked(&app), [false, false, false]);
+        assert!(app.toast.is_none());
+        for index in 0..2 {
+            app.toast = None;
+            app.toggle_sensitive(index);
+            assert!(app.toast.is_some(), "the refusal is visible");
+        }
+        app.toggle_sensitive(2);
+        assert_eq!(marked(&app), [false, false, true]);
         store.close(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
     }

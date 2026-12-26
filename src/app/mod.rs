@@ -301,6 +301,10 @@ impl CopyApp {
                     .zip(h.tab_item(Some(tab), index).cloned())
             };
             if let Some((id, mut item)) = edit {
+                if item.kind != history::ItemKind::Text && !item.sensitive {
+                    self.notify_error(t!("tabs.mark_text_only"));
+                    return;
+                }
                 item.sensitive = !item.sensitive;
                 item.cache = Default::default();
                 self.edit_tab(crate::storage::TabEdit::UpdateItem(id, item));
@@ -783,6 +787,7 @@ impl CopyApp {
         let alpha = (remaining / 0.3).min(1.0);
         let dot = if toast.error { p.danger } else { p.success };
         egui::Area::new(egui::Id::unique("toast"))
+            .order(egui::Order::Tooltip)
             .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -86.0))
             .interactable(false)
             .show(ctx, |ui| {

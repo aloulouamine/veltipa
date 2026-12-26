@@ -15,6 +15,7 @@
   "tabs.unavailable": "Datenbank nicht verfügbar",
   "tabs.save_failed": "Nicht gespeichert: {error}",
   "tabs.locked": "Gesperrte Einträge, die nicht entschlüsselt werden können: {n}",
+  "tabs.mark_text_only": "Hier kann nur Text ein Passwort sein",
   "app.title": "Zwischenablage",
   "search.hint": "Verlauf durchsuchen…",
   "footer.pause": "Pause",

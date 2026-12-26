@@ -15,6 +15,7 @@
   "tabs.unavailable": "データベースを利用できません",
   "tabs.save_failed": "保存できませんでした: {error}",
   "tabs.locked": "復号できないロック中の項目: {n}",
+  "tabs.mark_text_only": "ここではテキストのみパスワードにできます",
   "app.title": "クリップボード",
   "search.hint": "履歴を検索…",
   "footer.pause": "一時停止",

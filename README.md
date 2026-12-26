@@ -77,7 +77,7 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 | **⌥← / ⌥→**, **⌘← / ⌘→** | Déplacer le curseur dans la recherche |
 | **Entrée** ou clic | Coller l'élément dans l'app d'origine |
 | **⌘⌫** | Supprimer l'élément sélectionné |
-| **⌘L** | Marquer ou démarquer un élément comme mot de passe |
+| **⌘L** | Marquer ou démarquer un élément comme mot de passe (dans un onglet épinglé, seul un texte peut être marqué) |
 | **Échap** | Vider la recherche, puis masquer la fenêtre |
 
 ### Onglets épinglés

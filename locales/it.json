@@ -15,6 +15,7 @@
   "tabs.unavailable": "Database non disponibile",
   "tabs.save_failed": "Non salvato: {error}",
   "tabs.locked": "Elementi bloccati che non è possibile decifrare: {n}",
+  "tabs.mark_text_only": "Qui solo un testo può essere una password",
   "app.title": "Appunti",
   "search.hint": "Cerca nella cronologia…",
   "footer.pause": "Pausa",
