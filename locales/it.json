@@ -41,6 +41,7 @@
   "toast.copied": "Copiato negli appunti",
   "toast.marked_password": "Contrassegnato come password: cifrato e nascosto",
   "toast.shown_plain": "Mostrato in chiaro",
+  "toast.clear_text_remains": "Nei file del database può restare vecchio testo in chiaro. Veltipa riproverà a eliminarlo.",
   "toast.probable_encrypted": "{n} probabile/i password cifrata/e e nascosta/e",
   "toast.probable_removed": "{n} probabile/i password eliminata/e",
   "toast.login_needs_approval": "Approva in Impostazioni di Sistema → Generali → Elementi login",

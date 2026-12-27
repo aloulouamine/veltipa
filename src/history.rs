@@ -226,12 +226,22 @@ impl History {
         }
     }
 
-    pub fn with_store_deferred(store: Store, items: Vec<Item>) -> Self {
-        Self {
-            items,
-            store: Some(store),
-            ..Self::default()
+    /// Adosse à la base un historique déjà en service : les copies captées pendant
+    /// l'ouverture passent devant les éléments chargés, comme de nouvelles copies.
+    pub fn attach_store(&mut self, store: Store, loaded: Vec<Item>) {
+        let captured = std::mem::replace(&mut self.items, loaded);
+        self.store = Some(store);
+        self.version += 1;
+        for item in captured.into_iter().rev() {
+            let copied_at = item.copied_at;
+            self.push_at(item, copied_at);
         }
+    }
+
+    pub fn clear_text_may_remain(&self) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(Store::clear_text_may_remain)
     }
 
     pub fn edit_tabs_shared(
@@ -394,6 +404,10 @@ impl History {
     /// Ajoute un élément (texte, image, fichiers) en tête ; un doublon (même nature,
     /// même contenu) est remonté au lieu d'être dupliqué.
     pub fn push_item(&mut self, new: Item) -> bool {
+        self.push_at(new, now_secs())
+    }
+
+    fn push_at(&mut self, new: Item, copied_at: u64) -> bool {
         if new.text.trim().is_empty() || new.text.len() > self.limits.max_text_bytes {
             return false;
         }
@@ -402,7 +416,7 @@ impl History {
             Some(0) if !new.sensitive || self.items[0].sensitive => return false,
             Some(pos) => {
                 let mut item = self.items.remove(pos);
-                item.copied_at = now_secs();
+                item.copied_at = copied_at;
                 item.sensitive |= new.sensitive;
                 item.cache = ItemCache::default();
                 if !new.meta.is_empty() && new.meta != item.meta {
@@ -413,7 +427,7 @@ impl History {
             }
             None => {
                 let mut item = new;
-                item.copied_at = now_secs();
+                item.copied_at = copied_at;
                 self.items.insert(0, item);
                 self.evict();
             }
@@ -491,45 +505,69 @@ impl History {
         old: &Item,
         sensitive: bool,
     ) -> Result<bool, String> {
-        let (old, new, pending) = {
+        Self::mark_shared(history, sensitive, |item| {
+            Arc::ptr_eq(&item.cache.identity, &old.cache.identity)
+        })
+        .map(|changed| changed > 0)
+    }
+
+    /// Marque (ou démarque) en une seule demande les éléments choisis ; renvoie le
+    /// nombre d'éléments modifiés.
+    fn mark_shared(
+        history: &Arc<Mutex<Self>>,
+        sensitive: bool,
+        select: impl Fn(&Item) -> bool,
+    ) -> Result<usize, String> {
+        let (pairs, pending) = {
             let h = history.lock_safe();
-            let Some(old) = h
+            let pairs: Vec<(Item, Item)> = h
                 .items
                 .iter()
-                .find(|item| Arc::ptr_eq(&item.cache.identity, &old.cache.identity))
-                .cloned()
-            else {
-                return Ok(false);
-            };
-            if old.sensitive == sensitive {
-                return Ok(false);
+                .filter(|item| item.sensitive != sensitive && select(item))
+                .map(|old| {
+                    let mut new = old.clone();
+                    new.sensitive = sensitive;
+                    new.cache = ItemCache::default();
+                    (old.clone(), new)
+                })
+                .collect();
+            if pairs.is_empty() {
+                return Ok(0);
             }
-            let mut new = old.clone();
-            new.sensitive = sensitive;
-            new.cache = ItemCache::default();
             // Ordering with later deletes/copies is fixed before releasing the lock.
             let pending = h
                 .store
                 .as_ref()
-                .map(|s| s.replace_pending(&old, &new))
+                .map(|s| s.replace_pending(pairs.clone()))
                 .transpose()?;
-            (old, new, pending)
+            (pairs, pending)
         };
-        if let Some(pending) = pending {
-            pending.recv().map_err(|e| e.to_string())??;
-        }
+        let results = match pending {
+            Some(pending) => pending.recv().map_err(|e| e.to_string())?,
+            None => vec![Ok(()); pairs.len()],
+        };
         let mut h = history.lock_safe();
-        if let Some(index) = h
-            .items
-            .iter()
-            .position(|item| Arc::ptr_eq(&item.cache.identity, &old.cache.identity))
-        {
-            h.items[index] = new;
-            h.version += 1;
-            Ok(true)
-        } else {
-            Ok(false) // Removed, recopied or changed while waiting; never resurrect it.
+        let mut changed = 0;
+        let mut outcome = Ok(());
+        for ((old, new), result) in pairs.into_iter().zip(results) {
+            if result.is_err() {
+                outcome = result;
+                continue;
+            }
+            // Removed, recopied or changed while waiting: never resurrect it.
+            if let Some(item) = h
+                .items
+                .iter_mut()
+                .find(|item| Arc::ptr_eq(&item.cache.identity, &old.cache.identity))
+            {
+                *item = new;
+                changed += 1;
+            }
         }
+        if changed > 0 {
+            h.version += 1;
+        }
+        outcome.map(|()| changed)
     }
 
     /// Applique la détection aux éléments déjà enregistrés (ex. un mot de passe
@@ -559,34 +597,22 @@ impl History {
     }
 
     pub fn reclassify_shared(history: &Arc<Mutex<Self>>, keep: bool) -> Result<usize, String> {
-        let targets: Vec<_> = history
-            .lock_safe()
-            .items
-            .iter()
-            .filter(|it| {
-                it.kind == ItemKind::Text
-                    && !it.sensitive
-                    && crate::pasteboard::looks_like_password(&it.text)
-            })
-            .cloned()
-            .collect();
-        let mut changed = 0;
-        for item in targets {
-            if keep {
-                changed += usize::from(Self::set_sensitive_shared(history, &item, true)?);
-            } else {
-                let mut h = history.lock_safe();
-                if let Some(index) = h
-                    .items
-                    .iter()
-                    .position(|it| Arc::ptr_eq(&it.cache.identity, &item.cache.identity))
-                {
-                    h.remove(index);
-                    changed += 1;
-                }
-            }
+        let probable = |it: &Item| {
+            it.kind == ItemKind::Text
+                && !it.sensitive
+                && crate::pasteboard::looks_like_password(&it.text)
+        };
+        if keep {
+            return Self::mark_shared(history, true, probable);
         }
-        Ok(changed)
+        let mut h = history.lock_safe();
+        let targets: Vec<usize> = (0..h.items.len())
+            .filter(|&i| probable(&h.items[i]))
+            .collect();
+        for &i in targets.iter().rev() {
+            h.remove(i);
+        }
+        Ok(targets.len())
     }
 
     pub fn sensitive_count(&self) -> usize {
@@ -647,15 +673,11 @@ impl History {
             .collect()
     }
 
-    /// Vrai si l'image (par empreinte) est encore dans l'historique ou un onglet épinglé.
+    /// Vrai si l'image (par empreinte) est encore dans l'historique, seul propriétaire
+    /// du dossier `images/` (les onglets épinglés ont leur propre copie).
     pub fn has_image(&self, hash: &str) -> bool {
         self.items
             .iter()
-            .chain(
-                self.tabs
-                    .iter()
-                    .flat_map(|t| t.items.iter().map(|p| &p.item)),
-            )
             .any(|it| it.kind == ItemKind::Image && it.text == hash)
     }
 
@@ -930,10 +952,8 @@ mod tests {
                 }),
             )
             .unwrap();
-            let h = Arc::new(Mutex::new(History::with_store_deferred(
-                store.clone(),
-                items,
-            )));
+            let h = Arc::new(Mutex::new(History::default()));
+            h.lock_safe().attach_store(store.clone(), items);
             ready_tx.send(h.clone()).unwrap();
             History::edit_tabs_shared(&h, None).unwrap();
             store
@@ -951,6 +971,68 @@ mod tests {
             "copy during startup key request"
         );
         assert_eq!(h.lock_safe().tabs[0].items.len(), 1);
+        store.close(Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copies_made_while_the_history_waits_for_the_key_are_merged() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("veltipa-startup-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("h.db");
+        let open = |keys| Store::open(path.clone(), None, None, keys).unwrap();
+        let (store, _) = open(Box::new(|| Ok([7; 32])));
+        store.upsert(&Item::text("oldest", 1, false));
+        store.upsert(&Item::text("stored password", 2, true));
+        store.upsert(&Item::text("recent", 3, false));
+        store.close(Duration::from_secs(5));
+
+        let history = Arc::new(Mutex::new(h()));
+        history.lock_safe().set_limits(
+            Limits {
+                max_items: 4,
+                ..Limits::default()
+            },
+            now_secs(),
+        );
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let watcher_history = history.clone();
+        let watcher = std::thread::spawn(move || {
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut h = watcher_history.lock_safe();
+            h.push("first copy".into());
+            h.push("stored password".into());
+            h.push_with("copied password".into(), true);
+            drop(h);
+            release_tx.send(()).unwrap();
+        });
+        let (store, loaded) = open(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok([7; 32])
+        }));
+        watcher.join().unwrap();
+        history.lock_safe().attach_store(store.clone(), loaded);
+        let expected = [
+            ("copied password", true),
+            ("stored password", true),
+            ("first copy", false),
+            ("recent", false),
+        ];
+        let seen = |items: &[Item]| {
+            items
+                .iter()
+                .map(|i| (i.text.clone(), i.sensitive))
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<_> = expected.map(|(t, s)| (t.to_string(), s)).into();
+        assert_eq!(seen(history.lock_safe().items()), expected);
+        store.close(Duration::from_secs(5));
+        let (store, saved) = open(Box::new(|| Ok([7; 32])));
+        assert_eq!(seen(&saved), expected);
         store.close(Duration::from_secs(5));
         let _ = fs::remove_dir_all(dir);
     }

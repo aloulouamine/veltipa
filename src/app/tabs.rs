@@ -499,6 +499,7 @@ mod tests {
             last_expire: Instant::now(),
             login_status: login_item::Status::Unavailable,
             toast: None,
+            clear_text_warned: false,
             cache: None,
             all_rows: None,
             tray: None,
@@ -739,6 +740,42 @@ mod tests {
             );
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn held_command_backspace_never_deletes_a_pin() {
+        let mut app = app();
+        app.selected_tab = Some(1);
+        let ctx = egui::Context::default();
+        let press = |app: &mut CopyApp, pressed: bool| {
+            let rows = app.rows();
+            let mut deletes = false;
+            let mut event = key(egui::Key::Backspace, egui::Modifiers::COMMAND);
+            if let egui::Event::Key { pressed: p, .. } = &mut event {
+                *p = pressed;
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                        event,
+                    ],
+                    ..Default::default()
+                },
+                |ui| deletes |= app.handle_keys(ui.ctx(), &rows).delete.is_some(),
+            );
+            output.textures_delta.clear();
+            deletes
+        };
+        assert!(!press(&mut app, true), "the search is being edited");
+        app.query.clear();
+        assert!(
+            !press(&mut app, true),
+            "key repeat after the search is empty"
+        );
+        assert!(!press(&mut app, false));
+        assert!(press(&mut app, true), "a fresh press deletes");
+        assert!(!press(&mut app, true), "only one pin per press");
     }
 
     #[test]

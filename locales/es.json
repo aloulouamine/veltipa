@@ -41,6 +41,7 @@
   "toast.copied": "Copiado al portapapeles",
   "toast.marked_password": "Marcado como contraseña: cifrado y oculto",
   "toast.shown_plain": "Se muestra sin ocultar",
+  "toast.clear_text_remains": "Puede quedar texto antiguo sin cifrar en los archivos de la base de datos. Veltipa volverá a intentar eliminarlo.",
   "toast.probable_encrypted": "{n} posible(s) contraseña(s) cifrada(s) y oculta(s)",
   "toast.probable_removed": "{n} posible(s) contraseña(s) eliminada(s)",
   "toast.login_needs_approval": "Apruébalo en Ajustes del Sistema → General → Ítems de inicio",

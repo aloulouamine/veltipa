@@ -41,6 +41,7 @@
   "toast.copied": "تم النسخ إلى الحافظة",
   "toast.marked_password": "تم التعليم ككلمة سر: مشفّرة ومخفية",
   "toast.shown_plain": "معروضة كنص عادي",
+  "toast.clear_text_remains": "قد يبقى نص قديم غير مشفّر في ملفات قاعدة البيانات. سيحاول Veltipa إزالته مرة أخرى.",
   "toast.probable_encrypted": "تم تشفير وإخفاء {n} من كلمات السر المحتملة",
   "toast.probable_removed": "تم حذف {n} من كلمات السر المحتملة",
   "toast.login_needs_approval": "وافق عليه في إعدادات النظام ← عام ← عناصر تسجيل الدخول",

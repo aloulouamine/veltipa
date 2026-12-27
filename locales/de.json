@@ -41,6 +41,7 @@
   "toast.copied": "In die Zwischenablage kopiert",
   "toast.marked_password": "Als Passwort markiert: verschlüsselt und verborgen",
   "toast.shown_plain": "Im Klartext angezeigt",
+  "toast.clear_text_remains": "Alter Klartext kann noch in den Datenbankdateien stehen. Veltipa versucht erneut, ihn zu entfernen.",
   "toast.probable_encrypted": "{n} vermutliche(s) Passwort/Passwörter verschlüsselt und verborgen",
   "toast.probable_removed": "{n} vermutliche(s) Passwort/Passwörter entfernt",
   "toast.login_needs_approval": "In Systemeinstellungen → Allgemein → Anmeldeobjekte bestätigen",

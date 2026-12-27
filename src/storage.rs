@@ -17,8 +17,9 @@ use crate::crypto::{self, Cipher, Key};
 use crate::history::{Item, ItemKind};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -28,9 +29,12 @@ const LOAD_LIMIT: usize = 100_000;
 /// Fournit la clé de chiffrement (appelé au plus une fois, au premier besoin).
 pub type KeyProvider = Box<dyn FnMut() -> Result<Key, String> + Send>;
 
+/// Un résultat par remplacement, dans l'ordre demandé.
+type Replaced = Vec<Result<(), String>>;
+
 enum Cmd {
     Upsert(Item),
-    Replace(Item, Item, Sender<Result<(), String>>),
+    Replace(Vec<(Item, Item)>, Sender<Replaced>),
     Delete(Item),
     Clear,
     Tabs(Option<TabEdit>, Sender<Result<(u64, Vec<Tab>), String>>),
@@ -66,6 +70,7 @@ pub enum TabEdit {
 #[derive(Clone)]
 pub struct Store {
     tx: Sender<Cmd>,
+    clear_text_may_remain: Arc<AtomicBool>,
 }
 
 static GLOBAL: OnceLock<Store> = OnceLock::new();
@@ -117,15 +122,20 @@ impl Store {
         }
         let (tx, rx) = mpsc::channel::<Cmd>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<Item>, String>>();
+        let clear_text_may_remain = Arc::new(AtomicBool::new(false));
+        let flag = clear_text_may_remain.clone();
         thread::Builder::new()
             .name("storage".into())
-            .spawn(move || worker(db_path, legacy_json, images_dir, keys, rx, ready_tx))
+            .spawn(move || worker(db_path, legacy_json, images_dir, keys, flag, rx, ready_tx))
             .map_err(|e| e.to_string())?;
         // Délai généreux : le trousseau peut demander une autorisation à l'utilisateur.
         let items = ready_rx
             .recv_timeout(Duration::from_secs(120))
             .map_err(|_| "la base ne répond pas".to_string())??;
-        let store = Store { tx };
+        let store = Store {
+            tx,
+            clear_text_may_remain,
+        };
         let _ = GLOBAL.set(store.clone());
         Ok((store, items))
     }
@@ -137,20 +147,24 @@ impl Store {
     /// Same content, stored differently (marked or unmarked): its image files are kept.
     #[cfg(test)]
     pub fn replace(&self, old: &Item, new: &Item) -> Result<(), String> {
-        self.replace_pending(old, new)?
+        self.replace_pending(vec![(old.clone(), new.clone())])?
             .recv()
             .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect()
+    }
+
+    /// Vrai après un nettoyage échoué : un ancien texte en clair peut subsister
+    /// dans les fichiers de la base jusqu'à la prochaine tentative réussie.
+    pub fn clear_text_may_remain(&self) -> bool {
+        self.clear_text_may_remain.load(Ordering::Relaxed)
     }
 
     /// Enqueue while holding the history lock, then wait after releasing it.
-    pub fn replace_pending(
-        &self,
-        old: &Item,
-        new: &Item,
-    ) -> Result<Receiver<Result<(), String>>, String> {
+    pub fn replace_pending(&self, pairs: Vec<(Item, Item)>) -> Result<Receiver<Replaced>, String> {
         let (tx, rx) = mpsc::channel();
         self.tx
-            .send(Cmd::Replace(old.clone(), new.clone(), tx))
+            .send(Cmd::Replace(pairs, tx))
             .map_err(|e| e.to_string())?;
         Ok(rx)
     }
@@ -199,6 +213,7 @@ fn worker(
     legacy_json: Option<PathBuf>,
     images_dir: Option<PathBuf>,
     keys: KeyProvider,
+    clear_text_may_remain: Arc<AtomicBool>,
     rx: Receiver<Cmd>,
     ready: Sender<Result<Vec<Item>, String>>,
 ) {
@@ -219,6 +234,7 @@ fn worker(
             return;
         }
     };
+    db.clear_text_may_remain = clear_text_may_remain;
     match rt.block_on(db.has_encrypted_rows()) {
         Ok(found) => {
             let _ = ENCRYPTED_ROWS.set(found);
@@ -239,6 +255,7 @@ fn worker(
             return;
         }
     }
+    rt.block_on(db.scrub_if_pending());
     // Pinned secrets may prompt for the key. History is already available so
     // the UI and watcher can start; only this worker writes pinned files.
     if let Some(dir) = &images_dir {
@@ -249,12 +266,16 @@ fn worker(
     for cmd in rx.iter() {
         let result = match cmd {
             Cmd::Upsert(item) => rt.block_on(db.upsert(&item)),
-            Cmd::Replace(old, new, ack) => {
-                let _ = ack.send(rt.block_on(db.upsert_replacing(&new, Some(&old))));
+            Cmd::Replace(pairs, ack) => {
+                let mut results = Vec::with_capacity(pairs.len());
+                for (old, new) in &pairs {
+                    results.push(rt.block_on(db.upsert_replacing(new, Some(old))));
+                }
+                let _ = ack.send(results);
                 Ok(())
             }
             Cmd::Delete(item) => {
-                let r = rt.block_on(db.delete(&item));
+                let r = rt.block_on(db.delete(&item)).map(|_| ());
                 if r.is_ok() && item.kind == ItemKind::Image {
                     if let Some(dir) = &images_dir {
                         rt.block_on(db.release_images(dir, [item.text]));
@@ -325,6 +346,7 @@ fn worker(
         if let Err(e) = result {
             log::error!("écriture en base échouée : {e}");
         }
+        rt.block_on(db.scrub_if_pending());
     }
     drop(db);
     drop(rt);
@@ -338,6 +360,10 @@ struct Db {
     keys: KeyProvider,
     /// Résultat mis en cache : on ne redemande pas la clé (ni l'autorisation) à chaque fois.
     cipher: Option<Result<Cipher, String>>,
+    /// Copie en mémoire de la table `pending_scrub` : du texte en clair a été
+    /// remplacé et la base n'a pas encore été reconstruite.
+    scrub_pending: bool,
+    clear_text_may_remain: Arc<AtomicBool>,
 }
 
 /// Ligne brute lue en base.
@@ -374,10 +400,12 @@ impl Db {
         )
         .await
         .map_err(|e| format!("création du schéma : {e}"))?;
-        let db = Db {
+        let mut db = Db {
             conn,
             keys,
             cipher: None,
+            scrub_pending: false,
+            clear_text_may_remain: Arc::default(),
         };
         db.add_column_if_missing("sensitive", "INTEGER NOT NULL DEFAULT 0")
             .await?;
@@ -397,7 +425,45 @@ impl Db {
         .await?;
         db.exec("CREATE INDEX IF NOT EXISTS pinned_items_tab ON pinned_items (tab_id, id)")
             .await?;
+        db.exec("CREATE TABLE IF NOT EXISTS pending_scrub (id INTEGER PRIMARY KEY)")
+            .await?;
+        db.scrub_pending = db.has_pending_scrub().await?;
         Ok(db)
+    }
+
+    async fn has_pending_scrub(&self) -> Result<bool, String> {
+        let mut rows = self
+            .conn
+            .query("SELECT id FROM pending_scrub LIMIT 1", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows.next().await.map_err(|e| e.to_string())?.is_some())
+    }
+
+    /// À écrire dans la même transaction que le remplacement du texte en clair.
+    async fn record_pending_scrub(&self) -> Result<(), String> {
+        self.exec("INSERT OR IGNORE INTO pending_scrub (id) VALUES (1)")
+            .await
+    }
+
+    /// Reconstruit la base si du texte en clair a été remplacé. Un échec ne remet pas
+    /// en cause les écritures validées : il est signalé, puis retenté.
+    async fn scrub_if_pending(&mut self) {
+        if !self.scrub_pending {
+            return;
+        }
+        let result = match self.scrub_plaintext().await {
+            Ok(()) => self.exec("DELETE FROM pending_scrub").await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &result {
+            log::warn!(
+                "ancien texte en clair peut-être encore présent, nettoyage à retenter : {e}"
+            );
+        }
+        self.scrub_pending = result.is_err();
+        self.clear_text_may_remain
+            .store(result.is_err(), Ordering::Relaxed);
     }
 
     async fn exec(&self, sql: &str) -> Result<(), String> {
@@ -549,27 +615,41 @@ impl Db {
         Ok(tabs)
     }
 
-    async fn write_pin(&mut self, tab: i64, id: Option<i64>, item: &Item) -> Result<(), String> {
+    async fn write_pin(
+        &mut self,
+        tab: i64,
+        old: Option<&PinnedItem>,
+        item: &Item,
+    ) -> Result<(), String> {
         let stored = if item.sensitive {
             self.cipher()?.encrypt(&item.text)?
         } else {
             item.text.clone()
         };
-        let sql = match id {
-            Some(id) => format!("UPDATE pinned_items SET text = ?1, copied_at = {}, sensitive = {}, kind = ?2, meta = ?3 WHERE id = {id}", item.copied_at, i32::from(item.sensitive)),
+        let sql = match old {
+            Some(PinnedItem { id, .. }) => format!("UPDATE pinned_items SET text = ?1, copied_at = {}, sensitive = {}, kind = ?2, meta = ?3 WHERE id = {id}", item.copied_at, i32::from(item.sensitive)),
             None => format!("INSERT INTO pinned_items (tab_id, text, copied_at, sensitive, kind, meta) VALUES ({tab}, ?1, {}, {}, ?2, ?3)", item.copied_at, i32::from(item.sensitive)),
         };
-        self.conn
-            .execute(
-                &sql,
-                [stored.as_str(), item.kind.as_str(), item.meta.as_str()],
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        if item.sensitive {
-            self.scrub_plaintext().await?;
+        let hides_clear_text = item.sensitive && old.is_some_and(|p| !p.item.sensitive);
+        self.exec("BEGIN").await?;
+        let result = async {
+            self.conn
+                .execute(
+                    &sql,
+                    [stored.as_str(), item.kind.as_str(), item.meta.as_str()],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if hides_clear_text {
+                self.record_pending_scrub().await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        self.exec(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+            .await?;
+        self.scrub_pending |= result.is_ok() && hides_clear_text;
+        result
     }
 
     async fn scrub_plaintext(&self) -> Result<(), String> {
@@ -636,7 +716,7 @@ impl Db {
                 {
                     if item.sensitive && !old.item.sensitive {
                         item.copied_at = old.item.copied_at;
-                        self.write_pin(tab_id, Some(old.id), &item).await?;
+                        self.write_pin(tab_id, Some(old), &item).await?;
                     }
                     return Ok(());
                 }
@@ -644,9 +724,9 @@ impl Db {
             }
             TabEdit::UpdateItem(id, item) => {
                 let tabs = self.tabs().await?;
-                let tab = tabs
+                let (tab, old) = tabs
                     .iter()
-                    .find(|t| t.items.iter().any(|p| p.id == id))
+                    .find_map(|t| Some((t, t.items.iter().find(|p| p.id == id)?)))
                     .ok_or("missing item")?;
                 if tab
                     .items
@@ -655,7 +735,7 @@ impl Db {
                 {
                     return Err(t!("tabs.duplicate").into());
                 }
-                self.write_pin(tab.id, Some(id), &item).await
+                self.write_pin(tab.id, Some(old), &item).await
             }
             TabEdit::DeleteItem(id) => {
                 self.exec(&format!("DELETE FROM pinned_items WHERE id = {id}"))
@@ -765,6 +845,10 @@ impl Db {
                         .cipher()
                         .and_then(|c| Ok((c.encrypt(&row.text)?, c.fingerprint(&row.text))));
                     if let Ok((enc, fp)) = sealed {
+                        if !self.scrub_pending {
+                            self.record_pending_scrub().await?;
+                            self.scrub_pending = true;
+                        }
                         let sql = format!(
                             "UPDATE items SET text = ?1, fingerprint = ?2 WHERE id = {}",
                             row.id
@@ -789,7 +873,6 @@ impl Db {
         }
         if upgraded > 0 {
             log::info!("{upgraded} mot(s) de passe stocké(s) en clair désormais chiffré(s)");
-            self.scrub_plaintext().await?;
         }
         if undecryptable > 0 {
             log::warn!("{undecryptable} mot(s) de passe non déchiffrable(s) (clé absente ou différente) : masqués");
@@ -802,10 +885,6 @@ impl Db {
     }
 
     async fn upsert_replacing(&mut self, item: &Item, old: Option<&Item>) -> Result<(), String> {
-        // Resolve the key before touching the old row, including when unmarking.
-        if old.is_some_and(|old| old.sensitive) {
-            self.cipher()?;
-        }
         // Préparer la ligne : chiffrée pour un mot de passe, en clair sinon.
         let (stored, fingerprint) = if item.sensitive {
             let c = self
@@ -819,8 +898,9 @@ impl Db {
         // Supprimer puis réinsérer : l'élément prend un nouvel id, donc remonte en tête.
         self.exec("BEGIN").await?;
         let result = async {
+            let mut clear_rows = 0;
             if let Some(old) = old {
-                self.delete(old).await?;
+                clear_rows += self.delete(old).await?;
             } else if !item.sensitive {
                 // A newer copy can follow a pending mark before its UI result.
                 self.delete(item).await?;
@@ -832,7 +912,8 @@ impl Db {
                         .await
                         .map_err(|e| e.to_string())?;
                     // Ancienne copie en clair du même texte (avant qu'il soit marqué).
-                    self.conn
+                    clear_rows += self
+                        .conn
                         .execute("DELETE FROM items WHERE text = ?1", [item.text.as_str()])
                         .await
                         .map_err(|e| e.to_string())?;
@@ -865,18 +946,21 @@ impl Db {
                         .map_err(|e| e.to_string())?;
                 }
             }
-            Ok::<(), String>(())
+            let hides_clear_text = item.sensitive && clear_rows > 0;
+            if hides_clear_text {
+                self.record_pending_scrub().await?;
+            }
+            Ok::<bool, String>(hides_clear_text)
         }
         .await;
         self.exec(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
             .await?;
-        if result.is_ok() && item.sensitive {
-            self.scrub_plaintext().await?;
-        }
-        result
+        self.scrub_pending |= result?;
+        Ok(())
     }
 
-    async fn delete(&mut self, item: &Item) -> Result<(), String> {
+    /// Renvoie le nombre de lignes en clair supprimées.
+    async fn delete(&mut self, item: &Item) -> Result<u64, String> {
         if item.sensitive || matches!(&self.cipher, Some(Ok(_))) {
             if let Ok(fp) = self.cipher().map(|c| c.fingerprint(&item.text)) {
                 self.conn
@@ -892,7 +976,6 @@ impl Db {
                 [item.text.as_str(), item.kind.as_str()],
             )
             .await
-            .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
@@ -1090,6 +1173,8 @@ mod tests {
                     db.upsert(&plain).await.unwrap();
                     db.upsert_replacing(&secret, Some(&plain)).await.unwrap();
                 }
+                db.scrub_if_pending().await;
+                assert!(!db.has_pending_scrub().await.unwrap());
                 for file in [&path, &path.with_extension("db-wal")] {
                     let bytes = std::fs::read(file).unwrap_or_default();
                     assert!(
@@ -1101,6 +1186,188 @@ mod tests {
             });
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// Une autre connexion, avec une lecture ouverte, empêche la reconstruction.
+    struct Raw {
+        rt: tokio::runtime::Runtime,
+        conn: turso::Connection,
+    }
+
+    impl Raw {
+        fn open(path: &Path) -> Raw {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let conn = rt.block_on(async {
+                turso::Builder::new_local(path.to_str().unwrap())
+                    .experimental_vacuum(true)
+                    .build()
+                    .await
+                    .unwrap()
+                    .connect()
+                    .unwrap()
+            });
+            Raw { rt, conn }
+        }
+
+        fn exec(&self, sql: &str) {
+            self.rt.block_on(self.conn.execute(sql, ())).unwrap();
+        }
+
+        fn int(&self, sql: &str) -> i64 {
+            self.rt.block_on(async {
+                let mut rows = self.conn.query(sql, ()).await.unwrap();
+                let mut value = None;
+                while let Some(row) = rows.next().await.unwrap() {
+                    if let Ok(turso::Value::Integer(v)) = row.get_value(0) {
+                        value = Some(v);
+                    }
+                }
+                value.unwrap()
+            })
+        }
+
+        fn block_rebuild(&self) {
+            self.exec("BEGIN");
+            self.int("SELECT count(*) FROM items");
+        }
+    }
+
+    /// Le numéro de schéma de SQLite augmente à chaque VACUUM.
+    fn rebuilds(path: &Path) -> i64 {
+        Raw::open(path).int("PRAGMA schema_version")
+    }
+
+    #[test]
+    fn failed_scrub_keeps_committed_writes_and_is_retried() {
+        for pinned in [false, true] {
+            for restart in [false, true] {
+                let dir = temp_dir(&format!("scrub-retry-{pinned}-{restart}"));
+                let path = dir.join("h.db");
+                let k = [8; 32];
+                let marker = "unique-clear-text-needle-51c7";
+                let plain = item(marker, 1);
+                let hidden = secret(marker, 1);
+                let (mut store, _) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+                let tab = store.tabs(Some(TabEdit::Add("Pins".into()))).unwrap()[0].id;
+                if pinned {
+                    store.tabs(Some(TabEdit::Pin(tab, plain))).unwrap();
+                } else {
+                    store.upsert(&plain);
+                    store.tabs(None).unwrap();
+                }
+                let blocker = Raw::open(&path);
+                blocker.block_rebuild();
+                if pinned {
+                    let tabs = store.tabs(Some(TabEdit::Pin(tab, hidden))).unwrap();
+                    assert!(tabs[0].items[0].item.sensitive);
+                } else {
+                    store.replace(&item(marker, 1), &hidden).unwrap();
+                }
+                store.tabs(None).unwrap();
+                assert!(store.clear_text_may_remain(), "the user must be told");
+                if restart {
+                    assert!(store.close(Duration::from_secs(5)));
+                    let (reopened, items) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+                    assert_eq!(items.len(), usize::from(!pinned));
+                    assert!(items.iter().all(|i| i.sensitive && i.text == marker));
+                    store = reopened;
+                    store.tabs(None).unwrap();
+                    assert!(
+                        store.clear_text_may_remain(),
+                        "still pending after a restart"
+                    );
+                }
+                blocker.exec("COMMIT");
+                drop(blocker);
+                store.upsert(&item("later copy", 2));
+                store.tabs(None).unwrap();
+                store.tabs(None).unwrap();
+                assert!(!store.clear_text_may_remain());
+                assert!(store.close(Duration::from_secs(5)));
+                assert!(!contains(&file_bytes(&path), marker));
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn older_clear_passwords_load_even_when_the_rebuild_fails() {
+        let dir = temp_dir("upgrade-scrub-fails");
+        let path = dir.join("h.db");
+        let marker = "older-clear-password-needle-7b";
+        let (store, _) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        store.close(Duration::from_secs(5));
+        let blocker = Raw::open(&path);
+        blocker.exec(&format!(
+            "INSERT INTO items (text, copied_at, sensitive) VALUES ('{marker}', 5, 1)"
+        ));
+        blocker.block_rebuild();
+        let (store, items) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        assert_eq!(items, vec![secret(marker, 5)]);
+        store.tabs(None).unwrap();
+        assert!(store.clear_text_may_remain());
+        store.close(Duration::from_secs(5));
+        blocker.exec("COMMIT");
+        drop(blocker);
+        let (store, items) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        assert_eq!(items.len(), 1);
+        store.close(Duration::from_secs(5));
+        assert!(!contains(&file_bytes(&path), marker));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn database_is_rebuilt_only_for_replaced_clear_text_and_once_per_batch() {
+        use crate::history::History;
+        use std::sync::Mutex;
+        let dir = temp_dir("rebuild-count");
+        let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        let probable = ["Xk9#mL2$pQ8!vR", "Yt7#nK3$qW9!zB", "Zu6#bJ4$rE2!xC"];
+        for (at, text) in (1..).zip(probable) {
+            store.upsert(&item(text, at));
+        }
+        let tab = store.tabs(Some(TabEdit::Add("Pins".into()))).unwrap()[0].id;
+        store.close(Duration::from_secs(5));
+        let before = rebuilds(&path);
+
+        let (store, items) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        store.upsert(&secret("new secret", 10));
+        store.upsert(&secret("new secret", 11));
+        store
+            .tabs(Some(TabEdit::Pin(tab, secret("new pinned secret", 1))))
+            .unwrap();
+        store.close(Duration::from_secs(5));
+        assert_eq!(rebuilds(&path), before, "no clear text was replaced");
+
+        let (store, _) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        let history = Arc::new(Mutex::new(History::with_store(store.clone(), items)));
+        assert_eq!(History::reclassify_shared(&history, true), Ok(3));
+        store.close(Duration::from_secs(5));
+        assert_eq!(rebuilds(&path), before + 1);
+        let bytes = file_bytes(&path);
+        assert!(probable.iter().all(|text| !contains(&bytes, text)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unmarking_without_key_saves_the_item_as_ordinary_text() {
+        let dir = temp_dir("unmark-no-key");
+        let path = dir.join("h.db");
+        let refuse: KeyProvider = Box::new(|| Err("refused".into()));
+        let (store, _) = Store::open(path.clone(), None, None, refuse).unwrap();
+        let detected = secret("wrongly detected", 1);
+        store.upsert(&detected);
+        let mut h = crate::history::History::with_store(store.clone(), vec![detected]);
+        assert!(h.set_sensitive(0, false));
+        store.close(Duration::from_secs(5));
+        let (store, items) = Store::open(path, None, None, keys([7; 32])).unwrap();
+        assert_eq!(items, vec![item("wrongly detected", 1)]);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

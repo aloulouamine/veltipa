@@ -84,7 +84,7 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 | **← / →** | Changer d'onglet, même pendant une recherche (sans boucler ; sens inversé en arabe) |
 | **⌥← / ⌥→**, **⌘← / ⌘→** | Déplacer le curseur dans la recherche |
 | **Entrée** ou clic | Coller l'élément dans l'app d'origine |
-| **⌘⌫** | Supprimer l'élément sélectionné ; dans un onglet épinglé, une recherche non vide est seulement effacée |
+| **⌘⌫** | Supprimer l'élément sélectionné ; dans un onglet épinglé, une recherche non vide est seulement effacée, et garder les touches enfoncées ne supprime rien de plus |
 | **⌘L** | Marquer ou démarquer un élément comme mot de passe (dans un onglet épinglé, seul un texte peut être marqué) |
 | **Échap** | Vider la recherche, puis masquer la fenêtre |
 
@@ -105,6 +105,8 @@ Au démarrage, les fichiers sans référence sont nettoyés dans chaque dossier 
 Les secrets épinglés restent chiffrés, masqués et exclus de la recherche. Si le chiffrement n'est pas disponible, l'enregistrement échoue avec un message explicite. Les éléments épinglés impossibles à déchiffrer sont conservés ; leur nombre est affiché dans l'onglet et dans la confirmation de suppression. Les flèches et les touches de validation/suppression restent dans l'éditeur ou les réglages lorsqu'ils sont ouverts.
 
 Les onglets sont chargés en arrière-plan au démarrage. Une demande de clé pour une épingle ou un marquage peut encore faire attendre l'action de l'interface, mais ne garde pas le verrou de l'historique : la surveillance peut continuer à enregistrer les copies. Les réponses anciennes ne remplacent pas des modifications plus récentes.
+
+La surveillance démarre avant l'ouverture de la base : les copies faites pendant une demande du trousseau au lancement rejoignent l'historique une fois celui-ci chargé. Les images copiées pendant une demande de clé attendent en mémoire, compressées, jusqu'à 256 Mo ; au-delà, l'image est ignorée et le journal l'indique.
 
 ## Réglages
 
@@ -133,8 +135,8 @@ En arabe, toute l'interface passe de droite à gauche. Un texte arabe copié s'a
 - **Détection des mots de passe d'extensions** (Dashlane, 1Password, Bitwarden…, qui copient sans marqueur) : un texte sans espace de 8 à 128 caractères mêlant majuscules, minuscules et chiffres est traité comme un mot de passe. Les éléments déjà enregistrés sont rattrapés au lancement.
 - **Chiffrement** : si vous choisissez de garder les mots de passe, ils sont chiffrés en AES-256-GCM, affichés masqués (••••) et exclus de la recherche. Images et vignettes sont chiffrées avec une sous-clé de la même clé, liée à leur nom. La clé de 256 bits vit dans le **trousseau macOS** (service `com.amine.copyq-rs`) ; doublons et suppressions passent par une empreinte HMAC-SHA256.
 - **Jamais en clair** : si le trousseau est inaccessible, un mot de passe reste en mémoire et une image n'est pas gardée. Les données en clair des anciennes versions sont chiffrées au lancement.
-- Marquer après coup un élément de l'historique exige la clé avant de remplacer sa ligne. Si le trousseau refuse l'accès, l'élément reste inchangé et un message signale l'échec.
-- Après l'écriture d'un secret, la base est reconstruite (`VACUUM`, activé explicitement dans Turso), puis son journal est tronqué. Un checkpoint seul ne suffit pas : les pages libres peuvent encore contenir l'ancien texte. Les tests recherchent les anciens octets dans `history.db` et `history.db-wal`, y compris avec des pages libres et des textes sur plusieurs pages. Cela ne purge pas les sauvegardes ni les anciennes copies conservées par le système de fichiers.
+- Marquer après coup un élément de l'historique exige la clé avant de remplacer sa ligne. Si le trousseau refuse l'accès, l'élément reste inchangé et un message signale l'échec. Démarquer un élément gardé en mémoire faute de clé l'enregistre comme un texte ordinaire.
+- Quand un secret remplace un texte en clair, la base est reconstruite (`VACUUM`, activé explicitement dans Turso), puis son journal est tronqué, une seule fois pour un lot. Un échec n'annule pas l'enregistrement : un message prévient que du texte en clair peut rester, et le nettoyage est retenté aux écritures suivantes et au prochain lancement. Un checkpoint seul ne suffit pas : les pages libres peuvent encore contenir l'ancien texte. Les tests recherchent les anciens octets dans `history.db` et `history.db-wal`, y compris avec des pages libres et des textes sur plusieurs pages. Cela ne purge pas les sauvegardes ni les anciennes copies conservées par le système de fichiers.
 
 ## Où sont mes données ?
 

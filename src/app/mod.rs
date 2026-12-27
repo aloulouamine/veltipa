@@ -63,6 +63,8 @@ pub struct CopyApp {
     last_expire: Instant,
     login_status: login_item::Status,
     toast: Option<Toast>,
+    /// Avertissement déjà affiché : un ancien texte en clair peut rester dans la base.
+    clear_text_warned: bool,
     /// (onglet, version, requête) → lignes.
     cache: Option<QueryRows>,
     /// Lignes de tous les éléments (par onglet et version) : la recherche ne
@@ -77,6 +79,8 @@ impl CopyApp {
         cc: &eframe::CreationContext<'_>,
         history: Arc<Mutex<History>>,
         settings: Settings,
+        shared: clipboard::Shared,
+        ui_ready: clipboard::UiReady,
     ) -> Self {
         paste::init();
 
@@ -89,12 +93,7 @@ impl CopyApp {
         i18n::set(lang);
         log::info!("langue de l'interface : {}", lang.code());
         theme::install(&cc.egui_ctx, lang);
-        let shared = clipboard::Shared::new(
-            settings.save_passwords,
-            settings.detect_passwords,
-            settings.save_images,
-        );
-        clipboard::spawn_watcher(history.clone(), shared.clone(), cc.egui_ctx.clone());
+        let _ = ui_ready.set(cc.egui_ctx.clone());
         let initial_history = history.clone();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || {
@@ -154,6 +153,7 @@ impl CopyApp {
             limits_draft: None,
             last_expire: Instant::now(),
             toast,
+            clear_text_warned: false,
             cache: None,
             all_rows: None,
             tray,
@@ -285,12 +285,7 @@ impl CopyApp {
 
     /// Applique les limites des réglages à l'historique et à la surveillance.
     fn apply_limits(&mut self) -> usize {
-        self.shared
-            .max_image_pixels
-            .store(self.settings.max_image_pixels(), Ordering::Relaxed);
-        self.shared
-            .max_images
-            .store(self.settings.max_images, Ordering::Relaxed);
+        self.shared.apply_limits(&self.settings);
         let removed = self
             .history
             .lock_safe()
@@ -482,6 +477,11 @@ impl CopyApp {
             }
             self.prune_thumbs();
         }
+        let clear_text = self.history.lock_safe().clear_text_may_remain();
+        if clear_text && !self.clear_text_warned {
+            self.notify_error(t!("toast.clear_text_remains"));
+        }
+        self.clear_text_warned = clear_text;
         // Captures d'écran CI : ouvrir le panneau des réglages au démarrage.
         if std::mem::take(&mut self.open_settings_on_start) {
             self.settings_popup.open = true;
@@ -498,13 +498,24 @@ impl CopyApp {
         if self.keys_owned_by_panel() {
             return Pending::default();
         }
-        let (up, down, enter, esc, delete, mark) = ctx.input(|i| {
+        let (up, down, enter, esc, delete, fresh_delete, mark) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::Escape),
                 i.modifiers.command && i.key_pressed(egui::Key::Backspace),
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Backspace,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                }),
                 i.modifiers.command && i.key_pressed(egui::Key::L),
             )
         });
@@ -526,8 +537,9 @@ impl CopyApp {
         let current = rows.get(self.selected).map(|r| r.index);
         Pending {
             copy: current.filter(|_| enter),
-            delete: current
-                .filter(|_| delete && (self.selected_tab.is_none() || self.query.is_empty())),
+            delete: current.filter(|_| {
+                delete && (self.selected_tab.is_none() || (fresh_delete && self.query.is_empty()))
+            }),
             toggle: current.filter(|_| mark),
             ..Default::default()
         }
