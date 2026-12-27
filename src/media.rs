@@ -7,7 +7,8 @@
 //! Les fichiers (`<empreinte>.png.enc`, `<empreinte>.thumb.png.enc`) sont chiffrés en
 //! AES-256-GCM avec une sous-clé de la clé du trousseau (voir `crypto`) : une capture
 //! d'écran (relevé bancaire, code 2FA…) n'est jamais écrite en clair. Les images des
-//! versions précédentes, en clair, sont chiffrées au démarrage (`migrate_plain`).
+//! versions précédentes, en clair, sont chiffrées au démarrage (`migrate_plain`), après
+//! le nettoyage des fichiers sans référence (`remove_except`).
 
 use crate::crypto::Cipher;
 use image::{imageops::FilterType, ImageFormat, RgbaImage};
