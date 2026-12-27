@@ -14,6 +14,7 @@
   "tabs.duplicate": "Este contenido ya está en esta pestaña.",
   "tabs.unavailable": "Base de datos no disponible",
   "tabs.save_failed": "No se ha guardado: {error}",
+  "tabs.unsaved": "Cambios sin guardar. Elige Guardar para conservarlos o Cancelar para descartarlos.",
   "tabs.locked": "Elementos bloqueados que no se pueden descifrar: {n}",
   "tabs.mark_text_only": "Aquí solo un texto puede ser contraseña",
   "app.title": "Portapapeles",

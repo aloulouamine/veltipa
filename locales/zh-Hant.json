@@ -14,6 +14,7 @@
   "tabs.duplicate": "此內容已存在於此分頁中。",
   "tabs.unavailable": "資料庫無法使用",
   "tabs.save_failed": "未儲存：{error}",
+  "tabs.unsaved": "有未儲存的變更。請選擇「儲存」以保留，或「取消」以捨棄。",
   "tabs.locked": "無法解密的鎖定項目：{n}",
   "tabs.mark_text_only": "此處只有文字可以標記為密碼",
   "app.title": "剪貼簿",

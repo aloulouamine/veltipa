@@ -14,6 +14,7 @@
   "tabs.duplicate": "Ce contenu existe déjà dans cet onglet.",
   "tabs.unavailable": "Base de données indisponible",
   "tabs.save_failed": "Non enregistré : {error}",
+  "tabs.unsaved": "Modifications non enregistrées. Choisissez Enregistrer pour les garder ou Annuler pour les abandonner.",
   "tabs.locked": "Éléments verrouillés, impossibles à déchiffrer : {n}",
   "tabs.mark_text_only": "Ici, seul un texte peut être un mot de passe",
   "app.title": "Presse-papiers",

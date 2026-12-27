@@ -14,6 +14,7 @@
   "tabs.duplicate": "Este conteúdo já está nesta aba.",
   "tabs.unavailable": "Banco de dados indisponível",
   "tabs.save_failed": "Não foi salvo: {error}",
+  "tabs.unsaved": "Alterações não salvas. Escolha Salvar para mantê-las ou Cancelar para descartá-las.",
   "tabs.locked": "Itens bloqueados que não podem ser descriptografados: {n}",
   "tabs.mark_text_only": "Aqui, só um texto pode ser senha",
   "app.title": "Área de transferência",

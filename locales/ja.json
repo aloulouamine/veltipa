@@ -14,6 +14,7 @@
   "tabs.duplicate": "この内容はすでにこのタブにあります。",
   "tabs.unavailable": "データベースを利用できません",
   "tabs.save_failed": "保存できませんでした: {error}",
+  "tabs.unsaved": "未保存の変更があります。「保存」で保持するか、「キャンセル」で破棄してください。",
   "tabs.locked": "復号できないロック中の項目: {n}",
   "tabs.mark_text_only": "ここではテキストのみパスワードにできます",
   "app.title": "クリップボード",

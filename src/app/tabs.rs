@@ -11,6 +11,7 @@ pub(super) enum Dialog {
     Text {
         id: Option<i64>,
         item: Item,
+        original: Item,
         /// Detection still presets the password checkbox.
         detect: bool,
     },
@@ -248,7 +249,12 @@ impl CopyApp {
         };
         drop(h);
         let detect = id.is_none() && self.settings.detect_passwords;
-        self.open_dialog(Dialog::Text { id, item, detect });
+        self.open_dialog(Dialog::Text {
+            id,
+            original: item.clone(),
+            item,
+            detect,
+        });
     }
 
     pub(super) fn tab_dialog_ui(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -256,6 +262,13 @@ impl CopyApp {
             return;
         };
         let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if close
+            && matches!(&dialog, Dialog::Text { item, original, .. }
+            if item.text != original.text || item.sensitive != original.sensitive)
+        {
+            close = false;
+            self.notify_error(t!("tabs.unsaved"));
+        }
         let focus = std::mem::take(&mut self.focus_dialog);
         let alignment = if i18n::is_rtl() {
             Align2::RIGHT_TOP
@@ -319,7 +332,9 @@ impl CopyApp {
                             }
                         });
                     }
-                    Dialog::Text { id, item, detect } => {
+                    Dialog::Text {
+                        id, item, detect, ..
+                    } => {
                         egui::ScrollArea::vertical()
                             .max_height((ctx.content_rect().height() - 190.0).clamp(60.0, 240.0))
                             .show(ui, |ui| {
@@ -490,6 +505,48 @@ mod tests {
     }
 
     #[test]
+    fn escape_keeps_unsaved_editor_text() {
+        let mut app = app();
+        app.select_tab(Some(1));
+        let ctx = egui::Context::default();
+        theme::install(&ctx, i18n::Lang::En);
+        let frame = |app: &mut CopyApp, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.tab_dialog_ui(ui.ctx(), &theme::palette_ctx(ui.ctx())),
+            );
+            output.textures_delta.clear();
+        };
+        for existing in [None, Some(0)] {
+            app.open_text_dialog(existing);
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+            frame(
+                &mut app,
+                vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            );
+            assert!(app.tab_dialog.is_none(), "unchanged editor closes");
+            app.open_text_dialog(existing);
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+            frame(&mut app, vec![egui::Event::Text("unsaved draft".into())]);
+            frame(
+                &mut app,
+                vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            );
+            assert!(
+                matches!(&app.tab_dialog, Some(Dialog::Text { item, .. }) if item.text.contains("unsaved draft"))
+            );
+            assert!(app.toast.is_some(), "explain how to save or discard");
+        }
+    }
+
+    #[test]
     fn command_backspace_preserves_pins_while_searching() {
         for (tab, query, deletes) in [
             (Some(1), "searchable", false),
@@ -618,6 +675,7 @@ mod tests {
                     app.tab_dialog = Some(Dialog::Text {
                         id: None,
                         item: Item::default(),
+                        original: Item::default(),
                         detect: false,
                     })
                 }
@@ -777,6 +835,7 @@ mod tests {
         let text = |id| Dialog::Text {
             id,
             item: Item::text("typed", 1, false),
+            original: Item::text("typed", 1, false),
             detect: false,
         };
         let name = |id| Dialog::Name {
@@ -852,6 +911,7 @@ mod tests {
                     Dialog::Text {
                         id: None,
                         item: Item::text("typed", 1, false),
+                        original: Item::text("typed", 1, false),
                         detect: false,
                     }
                 } else {
