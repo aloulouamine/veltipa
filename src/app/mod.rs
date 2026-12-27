@@ -21,9 +21,11 @@ use eframe::egui::{self, Align2, Color32, FontId, Frame, Margin, RichText, Sense
 use row::{build_row, image_hashes, load_thumbnail, row_ui, Row, RowAction};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use widgets::{empty_state, ghost_button, hstack, hwrap, kbd, toggle, trailing, wt};
+use widgets::{
+    column, empty_state, ghost_button, hstack, hwrap, kbd, paragraph, toggle, trailing, wt,
+};
 
 const SETTINGS_POPUP: &str = "settings_popup";
 /// Hauteur réservée en haut pour les boutons de fenêtre macOS (barre de titre transparente).
@@ -35,6 +37,9 @@ struct Toast {
     duration: Duration,
     error: bool,
 }
+
+/// Mots de passe gardés (ou supprimés), et nombre d'éléments concernés.
+type Reclassified = (bool, Result<usize, String>);
 
 type QueryRows = (Option<i64>, u64, String, Arc<Vec<Row>>);
 
@@ -63,6 +68,10 @@ pub struct CopyApp {
     last_expire: Instant,
     login_status: login_item::Status,
     toast: Option<Toast>,
+    /// Avertissement déjà affiché : un ancien texte en clair peut rester dans la base.
+    clear_text_warned: bool,
+    /// Résultat attendu du rattrapage lancé au démarrage.
+    startup_reclassify: Option<mpsc::Receiver<Reclassified>>,
     /// (onglet, version, requête) → lignes.
     cache: Option<QueryRows>,
     /// Lignes de tous les éléments (par onglet et version) : la recherche ne
@@ -77,6 +86,8 @@ impl CopyApp {
         cc: &eframe::CreationContext<'_>,
         history: Arc<Mutex<History>>,
         settings: Settings,
+        shared: clipboard::Shared,
+        ui_ready: clipboard::UiReady,
     ) -> Self {
         paste::init();
 
@@ -89,12 +100,15 @@ impl CopyApp {
         i18n::set(lang);
         log::info!("langue de l'interface : {}", lang.code());
         theme::install(&cc.egui_ctx, lang);
-        let shared = clipboard::Shared::new(
-            settings.save_passwords,
-            settings.detect_passwords,
-            settings.save_images,
-        );
-        clipboard::spawn_watcher(history.clone(), shared.clone(), cc.egui_ctx.clone());
+        let _ = ui_ready.set(cc.egui_ctx.clone());
+        let initial_history = history.clone();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = History::edit_tabs_shared(&initial_history, None) {
+                log::error!("onglets indisponibles : {e}");
+            }
+            ctx.request_repaint();
+        });
 
         let tray = match tray::create(&cc.egui_ctx) {
             Ok(t) => Some(t),
@@ -146,6 +160,8 @@ impl CopyApp {
             limits_draft: None,
             last_expire: Instant::now(),
             toast,
+            clear_text_warned: false,
+            startup_reclassify: None,
             cache: None,
             all_rows: None,
             tray,
@@ -155,7 +171,7 @@ impl CopyApp {
         app.apply_limits();
         // Mots de passe copiés avant la détection (ex. depuis Dashlane) : rattrapage.
         if app.settings.detect_passwords {
-            app.reclassify();
+            app.reclassify_in_background(&cc.egui_ctx);
         }
         app
     }
@@ -211,7 +227,7 @@ impl CopyApp {
             self.notify_error(t!("toast.clipboard_unavailable"));
             return;
         };
-        if let Err(e) = clipboard::write_item(cb, &item) {
+        if let Err(e) = clipboard::write_item(cb, &item, self.selected_tab.is_some()) {
             self.notify_error(t!("toast.copy_failed", error = e));
             return;
         }
@@ -277,12 +293,7 @@ impl CopyApp {
 
     /// Applique les limites des réglages à l'historique et à la surveillance.
     fn apply_limits(&mut self) -> usize {
-        self.shared
-            .max_image_pixels
-            .store(self.settings.max_image_pixels(), Ordering::Relaxed);
-        self.shared
-            .max_images
-            .store(self.settings.max_images, Ordering::Relaxed);
+        self.shared.apply_limits(&self.settings);
         let removed = self
             .history
             .lock_safe()
@@ -312,14 +323,33 @@ impl CopyApp {
             }
             return;
         }
-        let now_sensitive = {
-            let mut h = self.history.lock_safe();
-            let Some(current) = h.items().get(index).map(|it| it.sensitive) else {
-                return;
-            };
-            h.set_sensitive(index, !current);
-            !current
+        let Some(item) = self.history.lock_safe().items().get(index).cloned() else {
+            return;
         };
+        let now_sensitive =
+            match History::set_sensitive_shared(&self.history, &item, !item.sensitive) {
+                Ok(true) => !item.sensitive,
+                Ok(false) => {
+                    let done = self.history.lock_safe().items().iter().any(|it| {
+                        it.kind == item.kind
+                            && it.text == item.text
+                            && it.sensitive != item.sensitive
+                    });
+                    if !done {
+                        self.notify_error(t!("toast.item_changed"));
+                        return;
+                    }
+                    !item.sensitive
+                }
+                Err(error) => {
+                    if item.sensitive {
+                        self.notify_error(t!("tabs.save_failed", error = error));
+                    } else {
+                        self.notify_mark_failed(error);
+                    }
+                    return;
+                }
+            };
         if now_sensitive {
             self.notify(t!("toast.marked_password"));
         } else {
@@ -327,20 +357,53 @@ impl CopyApp {
         }
     }
 
+    /// Marque refusée : l'élément reste tel quel. Le détail d'un refus du trousseau
+    /// est dans le journal et les réglages.
+    fn notify_mark_failed(&mut self, error: String) {
+        let error = if crate::storage::encryption_error().is_some() {
+            t!("error.keychain").to_string()
+        } else {
+            error
+        };
+        self.notify_error(t!("toast.mark_failed", error = error));
+    }
+
     /// Applique la détection aux éléments déjà enregistrés.
     fn reclassify(&mut self) {
-        let n = self
-            .history
-            .lock_safe()
-            .reclassify_probable_passwords(self.settings.save_passwords);
+        let keep = self.settings.save_passwords;
+        let result = History::reclassify_shared(&self.history, keep);
+        self.report_reclassified((keep, result));
+    }
+
+    /// Au démarrage, sans retarder la fenêtre si le trousseau demande une autorisation.
+    fn reclassify_in_background(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.startup_reclassify = Some(rx);
+        let history = self.history.clone();
+        let keep = self.settings.save_passwords;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((keep, History::reclassify_shared(&history, keep)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn report_reclassified(&mut self, (keep, result): Reclassified) {
+        let n = match result {
+            Ok(n) => n,
+            Err(error) => {
+                self.notify_mark_failed(error);
+                return;
+            }
+        };
         if n > 0 {
-            let what = if self.settings.save_passwords {
+            let what = if keep {
                 "chiffré(s) et masqué(s)"
             } else {
                 "supprimé(s)"
             };
             log::info!("{n} mot(s) de passe probable(s) déjà enregistré(s) : {what}");
-            self.notify(if self.settings.save_passwords {
+            self.notify(if keep {
                 t!("toast.probable_encrypted", n = n)
             } else {
                 t!("toast.probable_removed", n = n)
@@ -467,6 +530,19 @@ impl CopyApp {
             }
             self.prune_thumbs();
         }
+        let reclassified = self
+            .startup_reclassify
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(reclassified) = reclassified {
+            self.startup_reclassify = None;
+            self.report_reclassified(reclassified);
+        }
+        let clear_text = self.history.lock_safe().clear_text_may_remain();
+        if clear_text && !self.clear_text_warned {
+            self.notify_error(t!("toast.clear_text_remains"));
+        }
+        self.clear_text_warned = clear_text;
         // Captures d'écran CI : ouvrir le panneau des réglages au démarrage.
         if std::mem::take(&mut self.open_settings_on_start) {
             self.settings_popup.open = true;
@@ -483,13 +559,24 @@ impl CopyApp {
         if self.keys_owned_by_panel() {
             return Pending::default();
         }
-        let (up, down, enter, esc, delete, mark) = ctx.input(|i| {
+        let (up, down, enter, esc, delete, fresh_delete, mark) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::Escape),
                 i.modifiers.command && i.key_pressed(egui::Key::Backspace),
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Backspace,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                }),
                 i.modifiers.command && i.key_pressed(egui::Key::L),
             )
         });
@@ -511,7 +598,9 @@ impl CopyApp {
         let current = rows.get(self.selected).map(|r| r.index);
         Pending {
             copy: current.filter(|_| enter),
-            delete: current.filter(|_| delete),
+            delete: current.filter(|_| {
+                delete && (self.selected_tab.is_none() || (fresh_delete && self.query.is_empty()))
+            }),
             toggle: current.filter(|_| mark),
             ..Default::default()
         }
@@ -729,7 +818,9 @@ impl CopyApp {
                 for row in rows {
                     if let Some(hash) = &row.thumb {
                         if !self.thumbs.contains_key(hash) {
-                            if let Some(tex) = load_thumbnail(ctx, hash) {
+                            if let Some(tex) =
+                                load_thumbnail(ctx, hash, self.selected_tab.is_some())
+                            {
                                 self.thumbs.insert(hash.clone(), tex);
                             }
                         }
@@ -793,18 +884,25 @@ impl CopyApp {
             .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -86.0))
             .interactable(false)
             .show(ctx, |ui| {
+                // Marges du cadre (28) et de la fenêtre (28) déduites.
+                let width = ctx.content_rect().width() - 56.0;
                 Frame::NONE
                     .fill(p.text.gamma_multiply(alpha))
                     .corner_radius(18.0)
-                    .inner_margin(Margin::symmetric(14, 7))
+                    .inner_margin(Margin::symmetric(14, 11))
                     .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        // Hauteur d'une ligne de texte : la pastille reste en face.
+                        ui.spacing_mut().interact_size.y = 16.0;
                         hstack(ui, |ui| {
                             ui.label(
                                 RichText::new("●")
                                     .size(10.0)
                                     .color(dot.gamma_multiply(alpha)),
                             );
-                            ui.label(wt(&toast.message, 13.0, p.bg.gamma_multiply(alpha)));
+                            ui.with_layout(column(), |ui| {
+                                paragraph(ui, &toast.message, 13.0, p.bg.gamma_multiply(alpha));
+                            });
                         });
                     });
             });

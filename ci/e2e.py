@@ -1,6 +1,6 @@
 """Tests de bout en bout sur un vrai Mac (CI) : lance l'app, copie du texte,
 vérifie ce qui est enregistré. Usage : python3 ci/e2e.py <binaire>"""
-import os, shutil, sqlite3, subprocess, sys, tempfile, time, uuid
+import json, os, shutil, sqlite3, subprocess, sys, tempfile, time, uuid
 
 BIN = sys.argv[1]
 DATA = os.path.expanduser("~/Library/Application Support/com.amine.copyq-rs")
@@ -104,11 +104,25 @@ def check(name, cond):
 
 subprocess.run([sys.executable, "ci/seed_history.py", os.path.join(DATA, "history.json")], check=True)
 
-# Image en clair laissée par une version précédente : doit être chiffrée au lancement.
+# Image référencée en clair laissée par une version précédente : elle doit survivre
+# au nettoyage de démarrage, puis être chiffrée.
 IMG_DIR = os.path.join(DATA, "images")
 os.makedirs(IMG_DIR, exist_ok=True)
 LEGACY = os.path.join(IMG_DIR, "ancienne" + uuid.uuid4().hex[:8])
+LEGACY_HASH = os.path.basename(LEGACY)
 subprocess.run([sys.executable, "ci/make_png.py", LEGACY + ".png", "40", "20"], check=True)
+history_path = os.path.join(DATA, "history.json")
+with open(history_path) as f:
+    history = json.load(f)
+history["items"].append({
+    "text": LEGACY_HASH,
+    "copied_at": int(time.time()) - 500_000,
+    "sensitive": False,
+    "kind": "image",
+    "meta": "40 × 20",
+})
+with open(history_path, "w") as f:
+    json.dump(history, f, ensure_ascii=False)
 PNG_MAGIC = b"\x89PNG"
 
 
@@ -123,7 +137,7 @@ try:
     check("l'app tourne", app.poll() is None)
 
     texts = stored_texts()
-    check("l'ancien history.json est importé dans la base (11 éléments)", len(texts) == 11)
+    check("l'ancien history.json est importé dans la base (12 éléments)", len(texts) == 12)
     rows = stored_rows()
     check("le mot de passe importé est chiffré en base",
           any(sens and t.startswith("enc:v1:") for t, sens in rows))
@@ -131,7 +145,9 @@ try:
           b"hunter2-MotDePasse!" not in db_bytes())
     check("l'ordre est conservé à l'import", bool(texts) and texts[0] == "https://github.com/emilk/egui")
     check("le JSON est renommé après import", os.path.exists(os.path.join(DATA, "history.json.migrated")))
-    check("une image en clair d'une version précédente est chiffrée au lancement",
+    check("l'image référencée d'une version précédente reste dans l'historique",
+          any(kind == "image" and text == LEGACY_HASH for kind, text, _ in stored_kinds()))
+    check("une image référencée en clair d'une version précédente est chiffrée au lancement",
           not os.path.exists(LEGACY + ".png") and os.path.exists(LEGACY + ".png.enc")
           and not is_png(LEGACY + ".png.enc"))
 
@@ -162,7 +178,7 @@ try:
     time.sleep(2)
     rows = stored_kinds()
     images = [r for r in rows if r[0] == "image"]
-    check("une image copiée est enregistrée", len(images) == 1)
+    check("une image copiée est enregistrée", len(images) == 2)
     if images:
         _, h, meta = images[0]
         img_dir = os.path.join(DATA, "images")
@@ -177,7 +193,7 @@ try:
     copy_png(png)
     time.sleep(1.5)
     check("la même image recopiée n'est pas dupliquée",
-          len([r for r in stored_kinds() if r[0] == "image"]) == 1)
+          len([r for r in stored_kinds() if r[0] == "image"]) == 2)
 
     # Fichier copié dans le Finder (ex. une vidéo).
     media_file = os.path.join(tempfile.gettempdir(), "copyq e2e vidéo.mov")
@@ -218,7 +234,7 @@ time.sleep(4)
 app.terminate()
 app.wait(timeout=10)
 restart_log = open("e2e-app2.log").read()
-check("au redémarrage, la base est relue (15 éléments)", "base ouverte : 15 éléments" in restart_log)
+check("au redémarrage, la base est relue (16 éléments)", "base ouverte : 16 éléments" in restart_log)
 
 # Réglage « Enregistrer les mots de passe » activé : la copie confidentielle est gardée, masquée.
 settings_path = os.path.join(DATA, "settings.json")

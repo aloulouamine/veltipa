@@ -24,6 +24,7 @@ mod theme;
 mod tray;
 
 use eframe::egui;
+use logging::LockExt;
 use std::sync::{Arc, Mutex};
 
 fn main() -> eframe::Result<()> {
@@ -50,7 +51,20 @@ fn main() -> eframe::Result<()> {
         // Une autre instance tourne : elle vient d'afficher sa fenêtre.
         single_instance::Instance::Secondary => return Ok(()),
     };
-    let history = match storage::Store::open(
+    let settings = settings::Settings::load(&settings::default_path());
+    let shared = clipboard::Shared::new(
+        settings.save_passwords,
+        settings.detect_passwords,
+        settings.save_images,
+    );
+    shared.apply_limits(&settings);
+    let mut history = history::History::default();
+    history.set_limits(settings.limits(), history::now_secs());
+    let history = Arc::new(Mutex::new(history));
+    // Avant l'ouverture de la base, qui peut attendre une autorisation du trousseau :
+    // les copies faites pendant ce temps sont gardées en mémoire.
+    let ui_ready = clipboard::spawn_watcher(history.clone(), shared.clone());
+    match storage::Store::open(
         storage::default_db_path(),
         Some(history::legacy_json_path()),
         Some(media::images_dir()),
@@ -58,16 +72,11 @@ fn main() -> eframe::Result<()> {
         // image à chiffrer), et une seule fois pour la base et les images.
         Box::new(keychain::shared_key),
     ) {
-        Ok((store, items)) => history::History::with_store(store, items),
-        Err(e) => {
-            // L'app reste utilisable (historique en mémoire seulement) plutôt que de planter.
-            log::error!("base indisponible, historique non sauvegardé : {e}");
-            history::History::default()
-        }
-    };
-    let history = Arc::new(Mutex::new(history));
+        Ok((store, items)) => history.lock_safe().attach_store(store, items),
+        // L'app reste utilisable (historique en mémoire seulement) plutôt que de planter.
+        Err(e) => log::error!("base indisponible, historique non sauvegardé : {e}"),
+    }
 
-    let settings = settings::Settings::load(&settings::default_path());
     let options = eframe::NativeOptions {
         event_loop_builder: platform::launch_hook(settings.hide_dock_icon),
         viewport: egui::ViewportBuilder::default()
@@ -87,7 +96,9 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             instance.serve(cc.egui_ctx.clone());
-            Ok(Box::new(app::CopyApp::new(cc, history, settings)))
+            Ok(Box::new(app::CopyApp::new(
+                cc, history, settings, shared, ui_ready,
+            )))
         }),
     )
 }

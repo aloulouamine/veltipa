@@ -12,13 +12,20 @@ use crate::logging::LockExt;
 use crate::media::{self, Variant};
 use crate::pasteboard::{self, Payload};
 use eframe::egui;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// Mémoire maximale des images compressées en attente de la clé. Une image seule est
+/// toujours admise : sa taille est déjà bornée par le réglage des mégapixels.
+const MAX_WAITING_BYTES: usize = 256_000_000;
+
+/// Contexte de l'interface, défini une fois l'historique chargé et la fenêtre créée.
+pub type UiReady = Arc<OnceLock<egui::Context>>;
 
 /// Ce que le surveillant doit faire après un tour de boucle.
 #[derive(Debug, PartialEq)]
@@ -94,6 +101,14 @@ impl Shared {
         }
     }
 
+    /// Limites utiles à la surveillance (le reste est appliqué par l'historique).
+    pub fn apply_limits(&self, settings: &crate::settings::Settings) {
+        self.max_image_pixels
+            .store(settings.max_image_pixels(), Ordering::Relaxed);
+        self.max_images
+            .store(settings.max_images, Ordering::Relaxed);
+    }
+
     /// À appeler juste après que l'app a écrit dans le presse-papiers.
     pub fn mark_own_write(&self) {
         if let Some(c) = pasteboard::change_count() {
@@ -115,35 +130,78 @@ struct ImageJob {
     rgba: Vec<u8>,
 }
 
-/// Fil dédié à l'écriture des images. File d'attente courte : au-delà, la
-/// surveillance attend (pas d'accumulation de captures en mémoire).
-struct Encoder {
-    tx: Option<mpsc::SyncSender<ImageJob>>,
-    history: Arc<Mutex<History>>,
-    dir: PathBuf,
-    ctx: egui::Context,
-    /// Chiffreur des fichiers (clé du trousseau, demandée au premier besoin).
-    cipher: CipherSource,
+/// Image compressée, en mémoire seulement tant que la clé n'est pas disponible.
+struct EncodedJob {
+    hash: String,
+    width: u32,
+    height: u32,
+    image: media::Encoded,
 }
 
 /// Fournit le chiffreur (le trousseau en production, une clé de test sinon).
 type CipherSource = fn() -> Result<Arc<Cipher>, String>;
 
+/// Fil dédié à la compression des images, qui n'attend jamais la clé. File d'attente
+/// courte : les captures brutes ne s'accumulent pas en mémoire.
+struct Encoder {
+    tx: Option<mpsc::SyncSender<ImageJob>>,
+    encoded: mpsc::Sender<EncodedJob>,
+    writer: ImageWriter,
+}
+
+/// Chiffrement et écriture des images, dans un fil qui peut attendre la clé.
+#[derive(Clone)]
+struct ImageWriter {
+    history: Arc<Mutex<History>>,
+    dir: PathBuf,
+    ui: UiReady,
+    /// Chiffreur des fichiers (clé du trousseau, demandée au premier besoin).
+    cipher: CipherSource,
+    /// Images compressées pas encore écrites (empreinte → taille).
+    waiting: Arc<Mutex<HashMap<String, usize>>>,
+    max_waiting: usize,
+}
+
 impl Encoder {
-    fn spawn(history: Arc<Mutex<History>>, dir: PathBuf, ctx: egui::Context) -> Self {
+    fn spawn(
+        history: Arc<Mutex<History>>,
+        dir: PathBuf,
+        ui: UiReady,
+        cipher: CipherSource,
+        max_waiting: usize,
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel::<ImageJob>(2);
-        let cipher: CipherSource = keychain::shared_cipher;
+        let (encoded, encoded_rx) = mpsc::channel::<EncodedJob>();
+        let writer = ImageWriter {
+            history,
+            dir,
+            ui,
+            cipher,
+            waiting: Arc::default(),
+            max_waiting,
+        };
+        let disk = writer.clone();
+        if let Err(e) = thread::Builder::new()
+            .name("image-writer".into())
+            .spawn(move || {
+                // Le nettoyage du dossier au démarrage doit précéder toute écriture.
+                disk.ui.wait();
+                disk.migrate_plain_images();
+                for job in encoded_rx {
+                    disk.write(job);
+                }
+            })
+        {
+            log::error!("écriture des images indisponible : {e}");
+        }
         let worker = Encoder {
             tx: None,
-            history: history.clone(),
-            dir: dir.clone(),
-            ctx: ctx.clone(),
-            cipher,
+            encoded: encoded.clone(),
+            writer: writer.clone(),
         };
         let tx = thread::Builder::new()
             .name("image-encoder".into())
             .spawn(move || {
-                worker.migrate_plain_images();
                 for job in rx {
                     worker.encode(job);
                 }
@@ -153,27 +211,9 @@ impl Encoder {
             .map(|_| tx);
         Encoder {
             tx,
-            history,
-            dir,
-            ctx,
-            cipher,
+            encoded,
+            writer,
         }
-    }
-
-    /// Images en clair d'une version précédente : chiffrées une fois pour toutes.
-    /// Le trousseau n'est sollicité que s'il y en a.
-    fn migrate_plain_images(&self) {
-        if !media::has_plain(&self.dir) {
-            return;
-        }
-        match (self.cipher)() {
-            Ok(c) => {
-                let n = media::migrate_plain(&self.dir, &c);
-                log::info!("{n} fichier(s) image d'une version précédente désormais chiffré(s)");
-            }
-            Err(e) => log::error!("images en clair non chiffrées (trousseau : {e})"),
-        }
-        self.ctx.request_repaint();
     }
 
     fn submit(&self, job: ImageJob) {
@@ -195,10 +235,85 @@ impl Encoder {
             height,
             rgba,
         } = job;
+        if self.writer.waiting.lock_safe().contains_key(&hash) {
+            return;
+        }
+        let image = match media::encode(width, height, rgba) {
+            Ok(image) => image,
+            Err(e) => return self.writer.discard(&hash, &e),
+        };
+        if !self.writer.reserve(&hash, image.size()) {
+            return self
+                .writer
+                .discard(&hash, "trop d'images en attente d'écriture");
+        }
+        let job = EncodedJob {
+            hash,
+            width,
+            height,
+            image,
+        };
+        if let Err(mpsc::SendError(job)) = self.encoded.send(job) {
+            self.writer.waiting.lock_safe().remove(&job.hash);
+            self.writer.discard(&job.hash, "écriture arrêtée");
+        }
+    }
+}
+
+impl ImageWriter {
+    /// Images en clair d'une version précédente : chiffrées une fois pour toutes.
+    /// Le trousseau n'est sollicité que s'il y en a.
+    fn migrate_plain_images(&self) {
+        if !media::has_plain(&self.dir) {
+            return;
+        }
+        match (self.cipher)() {
+            Ok(c) => {
+                let n = media::migrate_plain(&self.dir, &c);
+                log::info!("{n} fichier(s) image d'une version précédente désormais chiffré(s)");
+            }
+            Err(e) => log::error!("images en clair non chiffrées (trousseau : {e})"),
+        }
+        self.repaint();
+    }
+
+    fn repaint(&self) {
+        if let Some(ctx) = self.ui.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Taille du fichier déjà enregistré ; inconnue avant la fin du nettoyage de démarrage,
+    /// qui peut encore supprimer un fichier sans référence.
+    fn stored_size(&self, hash: &str) -> Option<u64> {
+        self.ui.get()?;
+        media::stored_size(&self.dir, hash)
+    }
+
+    fn reserve(&self, hash: &str, size: usize) -> bool {
+        let mut waiting = self.waiting.lock_safe();
+        let total: usize = waiting.values().sum();
+        if total > 0 && total + size > self.max_waiting {
+            return false;
+        }
+        waiting.insert(hash.to_owned(), size);
+        true
+    }
+
+    fn write(&self, job: EncodedJob) {
+        let EncodedJob {
+            hash,
+            width,
+            height,
+            image,
+        } = job;
         // Jamais d'image en clair : sans clé, l'image n'est pas gardée.
         let written = (self.cipher)()
             .map_err(|e| format!("trousseau inaccessible ({e})"))
-            .and_then(|c| media::write(&self.dir, &hash, width, height, rgba, &c));
+            .and_then(|c| media::write(&self.dir, &hash, &image, &c));
+        // Avant de consulter l'historique : une nouvelle copie ajoutée entre-temps y est
+        // déjà, une copie ultérieure sera de nouveau encodée.
+        self.waiting.lock_safe().remove(&hash);
         match written {
             Ok(size) => {
                 let mut h = self.history.lock_safe();
@@ -209,18 +324,35 @@ impl Encoder {
                     h.cleanup_image(&self.dir, &hash);
                 }
             }
-            Err(e) => {
-                log::warn!("image non enregistrée : {e}");
-                self.history.lock_safe().remove_image(&hash);
-            }
+            Err(e) => return self.discard(&hash, &e),
         }
-        self.ctx.request_repaint();
+        self.repaint();
+    }
+
+    /// Retire de l'historique une image qui ne sera pas écrite, sauf si ses fichiers
+    /// existent déjà (copie d'une image enregistrée, faite pendant le démarrage).
+    fn discard(&self, hash: &str, reason: &str) {
+        log::warn!("image non enregistrée : {reason}");
+        let stored =
+            self.stored_size(hash).is_some() && media::thumb_path(&self.dir, hash).is_file();
+        if !stored {
+            self.history.lock_safe().remove_image(hash);
+        }
+        self.repaint();
     }
 }
 
-pub fn spawn_watcher(history: Arc<Mutex<History>>, shared: Shared, ctx: egui::Context) {
-    let images_dir = media::images_dir();
-    let encoder = Encoder::spawn(history.clone(), images_dir.clone(), ctx.clone());
+/// Lance la surveillance, avant même l'ouverture de la base : l'appelant définit la
+/// valeur renvoyée une fois l'historique chargé et l'interface créée.
+pub fn spawn_watcher(history: Arc<Mutex<History>>, shared: Shared) -> UiReady {
+    let ui = UiReady::default();
+    let encoder = Encoder::spawn(
+        history.clone(),
+        media::images_dir(),
+        ui.clone(),
+        keychain::shared_cipher,
+        MAX_WAITING_BYTES,
+    );
     let spawned = thread::Builder::new()
         .name("clipboard-watcher".into())
         .spawn(move || {
@@ -308,7 +440,7 @@ pub fn spawn_watcher(history: Arc<Mutex<History>>, shared: Shared, ctx: egui::Co
                         let item = Item {
                             text: hash.clone(),
                             kind: ItemKind::Image,
-                            meta: match media::stored_size(&images_dir, &hash) {
+                            meta: match encoder.writer.stored_size(&hash) {
                                 Some(size) => media::describe(w, h, size),
                                 None => {
                                     pending_image = Some(ImageJob {
@@ -359,7 +491,7 @@ pub fn spawn_watcher(history: Arc<Mutex<History>>, shared: Shared, ctx: egui::Co
                     }
                 };
                 if history.lock_safe().push_item(item) {
-                    ctx.request_repaint();
+                    encoder.writer.repaint();
                 }
                 // Après l'ajout : le fil des images vérifie que l'image est toujours là.
                 if let Some(job) = pending_image.take() {
@@ -370,10 +502,15 @@ pub fn spawn_watcher(history: Arc<Mutex<History>>, shared: Shared, ctx: egui::Co
     if let Err(e) = spawned {
         log::error!("Impossible de lancer la surveillance du presse-papiers : {e}");
     }
+    ui
 }
 
 /// Remet un élément dans le presse-papiers (texte, image ou fichiers).
-pub fn write_item(clipboard: &mut arboard::Clipboard, item: &Item) -> Result<(), String> {
+pub fn write_item(
+    clipboard: &mut arboard::Clipboard,
+    item: &Item,
+    pinned: bool,
+) -> Result<(), String> {
     match item.kind {
         ItemKind::Text => clipboard
             .set_text(item.text.clone())
@@ -383,12 +520,16 @@ pub fn write_item(clipboard: &mut arboard::Clipboard, item: &Item) -> Result<(),
                 log::warn!("recopie d'image impossible : {e}");
                 t!("error.keychain").to_string()
             })?;
-            let (w, h, rgba) =
-                media::load_rgba(&media::images_dir(), &item.text, Variant::Full, &cipher)
-                    .map_err(|e| {
-                        log::warn!("image illisible : {e}");
-                        t!("error.image_unreadable").to_string()
-                    })?;
+            let (w, h, rgba) = media::load_rgba(
+                &media::item_images_dir(pinned),
+                &item.text,
+                Variant::Full,
+                &cipher,
+            )
+            .map_err(|e| {
+                log::warn!("image illisible : {e}");
+                t!("error.image_unreadable").to_string()
+            })?;
             clipboard
                 .set_image(arboard::ImageData {
                     width: w as usize,
@@ -471,54 +612,185 @@ pub fn media_selftest() -> i32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn encoder_writes_files_then_completes_meta_and_leaves_no_orphans() {
-        let dir = std::env::temp_dir().join(format!("veltipa-encoder-{}", std::process::id()));
+    fn test_cipher() -> Result<Arc<Cipher>, String> {
+        static C: OnceLock<Arc<Cipher>> = OnceLock::new();
+        Ok(
+            C.get_or_init(|| Arc::new(Cipher::new(&crate::crypto::generate_key())))
+                .clone(),
+        )
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("veltipa-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let history = Arc::new(Mutex::new(History::default()));
-        fn test_cipher() -> Result<Arc<Cipher>, String> {
-            static C: std::sync::OnceLock<Arc<Cipher>> = std::sync::OnceLock::new();
-            Ok(
-                C.get_or_init(|| Arc::new(Cipher::new(&crate::crypto::generate_key())))
-                    .clone(),
-            )
+        dir
+    }
+
+    fn ready() -> UiReady {
+        Arc::new(OnceLock::from(egui::Context::default()))
+    }
+
+    fn image_job(seed: u8) -> ImageJob {
+        let rgba = vec![seed; 8 * 4 * 4];
+        ImageJob {
+            hash: media::hash_rgba(8, 4, &rgba),
+            width: 8,
+            height: 4,
+            rgba,
         }
-        let enc = Encoder {
-            tx: None,
-            history: history.clone(),
-            dir: dir.clone(),
-            ctx: egui::Context::default(),
-            cipher: test_cipher,
-        };
-        let job = |seed: u8| {
-            let rgba = vec![seed; 8 * 4 * 4];
-            ImageJob {
-                hash: media::hash_rgba(8, 4, &rgba),
-                width: 8,
-                height: 4,
-                rgba,
-            }
-        };
-        // Image toujours dans l'historique : fichiers écrits, taille ajoutée.
-        let kept = job(1);
-        let hash = kept.hash.clone();
-        history.lock_safe().push_item(Item {
-            text: hash.clone(),
+    }
+
+    fn image_item(hash: &str) -> Item {
+        Item {
+            text: hash.into(),
             kind: ItemKind::Image,
             meta: media::dimensions(8, 4),
             ..Default::default()
+        }
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn encoder_writes_files_then_completes_meta_and_leaves_no_orphans() {
+        let dir = temp_dir("encoder");
+        let history = Arc::new(Mutex::new(History::default()));
+        let enc = Encoder::spawn(
+            history.clone(),
+            dir.clone(),
+            ready(),
+            test_cipher,
+            MAX_WAITING_BYTES,
+        );
+        let idle = || enc.writer.waiting.lock_safe().is_empty();
+        // Image supprimée pendant l'encodage, mais encore épinglée : l'onglet a sa propre
+        // copie, aucun fichier ne reste dans le dossier de l'historique.
+        let gone = image_job(2);
+        let gone_hash = gone.hash.clone();
+        history.lock_safe().tabs.push(crate::storage::Tab {
+            id: 1,
+            name: "Pins".into(),
+            items: vec![crate::storage::PinnedItem {
+                id: 1,
+                item: image_item(&gone_hash),
+            }],
+            locked: 0,
         });
-        enc.encode(kept);
+        enc.submit(gone);
+        // Image toujours dans l'historique : fichiers écrits, taille ajoutée.
+        let kept = image_job(1);
+        let hash = kept.hash.clone();
+        history.lock_safe().push_item(image_item(&hash));
+        enc.submit(kept);
+        wait_until("metadata completed", || {
+            history.lock_safe().items()[0].meta.starts_with("8 × 4 · ")
+        });
+        assert!(idle());
         assert!(media::full_path(&dir, &hash).exists());
         assert!(media::thumb_path(&dir, &hash).exists());
-        let meta = history.lock_safe().items()[0].meta.clone();
-        assert!(meta.starts_with("8 × 4 · "), "{meta}");
-        // Image supprimée pendant l'encodage : aucun fichier ne reste.
-        let gone = job(2);
-        let gone_hash = gone.hash.clone();
-        enc.encode(gone);
         assert!(!media::full_path(&dir, &gone_hash).exists());
         assert!(!media::thumb_path(&dir, &gone_hash).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn images_copied_during_a_key_request_never_block_and_stay_bounded() {
+        static ANSWERED: OnceLock<()> = OnceLock::new();
+        fn pending_cipher() -> Result<Arc<Cipher>, String> {
+            ANSWERED.wait();
+            test_cipher()
+        }
+        let dir = temp_dir("encoder-key-wait");
+        let history = Arc::new(Mutex::new(History::default()));
+        let size = media::encode(8, 4, image_job(0).rgba).unwrap().size();
+        let enc = Encoder::spawn(
+            history.clone(),
+            dir.clone(),
+            ready(),
+            pending_cipher,
+            size * 6 + size / 2,
+        );
+        let (done_tx, done_rx) = mpsc::channel();
+        let h = history.clone();
+        let copies = thread::spawn(move || {
+            for seed in [0, 1, 2, 3, 4, 5, 5, 6, 7] {
+                let job = image_job(seed);
+                h.lock_safe().push_item(image_item(&job.hash));
+                enc.submit(job);
+            }
+            done_tx.send(()).unwrap();
+            enc
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("copies must go on while the key request is pending");
+        wait_until("images over the bound are skipped", || {
+            history.lock_safe().len() == 6
+        });
+        assert!(
+            !dir.exists() || std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "nothing on disk before the key"
+        );
+        ANSWERED.set(()).unwrap();
+        let enc = copies.join().unwrap();
+        wait_until("waiting images are written", || {
+            enc.writer.waiting.lock_safe().is_empty()
+                && history
+                    .lock_safe()
+                    .items()
+                    .iter()
+                    .all(|i| i.meta.contains(" · "))
+        });
+        for seed in 0..6 {
+            let job = image_job(seed);
+            let (_, _, rgba) =
+                media::load_rgba(&dir, &job.hash, Variant::Full, &test_cipher().unwrap()).unwrap();
+            assert_eq!(rgba, job.rgba);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn images_copied_during_startup_wait_for_cleanup_and_keep_stored_files() {
+        let dir = temp_dir("encoder-startup");
+        let history = Arc::new(Mutex::new(History::default()));
+        let refused: CipherSource = || Err("refused".into());
+        let ui = UiReady::default();
+        let enc = Encoder::spawn(
+            history.clone(),
+            dir.clone(),
+            ui.clone(),
+            refused,
+            MAX_WAITING_BYTES,
+        );
+        let (stored, new) = (image_job(1), image_job(2));
+        let stored_hash = stored.hash.clone();
+        let image = media::encode(8, 4, image_job(1).rgba).unwrap();
+        media::write(&dir, &stored_hash, &image, &test_cipher().unwrap()).unwrap();
+        assert!(enc.writer.stored_size(&stored_hash).is_none());
+        for job in [stored, new] {
+            history.lock_safe().push_item(image_item(&job.hash));
+            enc.submit(job);
+        }
+        wait_until("both images encoded", || {
+            enc.writer.waiting.lock_safe().len() == 2
+        });
+        assert_eq!(
+            history.lock_safe().len(),
+            2,
+            "nothing decided before startup"
+        );
+        assert!(ui.set(egui::Context::default()).is_ok());
+        wait_until("the unsaved image is dropped", || {
+            history.lock_safe().len() == 1
+        });
+        assert_eq!(history.lock_safe().items()[0].text, stored_hash);
         let _ = std::fs::remove_dir_all(dir);
     }
 

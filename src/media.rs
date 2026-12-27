@@ -7,7 +7,8 @@
 //! Les fichiers (`<empreinte>.png.enc`, `<empreinte>.thumb.png.enc`) sont chiffrés en
 //! AES-256-GCM avec une sous-clé de la clé du trousseau (voir `crypto`) : une capture
 //! d'écran (relevé bancaire, code 2FA…) n'est jamais écrite en clair. Les images des
-//! versions précédentes, en clair, sont chiffrées au démarrage (`migrate_plain`).
+//! versions précédentes, en clair, sont chiffrées au démarrage (`migrate_plain`), après
+//! le nettoyage des fichiers sans référence (`remove_except`).
 
 use crate::crypto::Cipher;
 use image::{imageops::FilterType, ImageFormat, RgbaImage};
@@ -46,6 +47,44 @@ impl Variant {
 
 pub fn images_dir() -> PathBuf {
     crate::history::data_dir().join("images")
+}
+
+pub fn pinned_dir(history_images: &Path) -> PathBuf {
+    history_images.with_file_name("pinned-images")
+}
+
+pub fn item_images_dir(pinned: bool) -> PathBuf {
+    if pinned {
+        pinned_dir(&images_dir())
+    } else {
+        images_dir()
+    }
+}
+
+/// Copy ciphertext only. Both durable files must exist before a pin is committed.
+/// Interrupted copies are unreferenced and can be swept on the next startup.
+pub fn copy_to_pinned(source: &Path, hash: &str) -> Result<(), String> {
+    let dest = pinned_dir(source);
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    for variant in [Variant::Full, Variant::Thumb] {
+        let target = path(&dest, hash, variant);
+        if target.is_file() {
+            continue;
+        }
+        let tmp = target.with_extension("tmp");
+        let result = (|| {
+            std::fs::copy(path(source, hash, variant), &tmp)?;
+            std::fs::File::open(&tmp)?.sync_all()?;
+            std::fs::rename(&tmp, &target)
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e.to_string());
+        }
+    }
+    std::fs::File::open(&dest)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())
 }
 
 pub fn path(dir: &Path, hash: &str, variant: Variant) -> PathBuf {
@@ -163,49 +202,53 @@ pub fn save_rgba_limited(
 ) -> Result<Saved, String> {
     check(width, height, &rgba, max_pixels)?;
     let hash = hash_rgba(width, height, &rgba);
-    let size = write(dir, &hash, width, height, rgba, cipher)?;
+    let size = write(dir, &hash, &encode(width, height, rgba)?, cipher)?;
     Ok(Saved {
         meta: describe(width, height, size),
         hash,
     })
 }
 
-/// Écrit l'image et sa vignette (la partie lente : encodage PNG, puis chiffrement) ;
-/// renvoie la taille du fichier. Les fichiers déjà présents ne sont pas réécrits.
-pub fn write(
-    dir: &Path,
-    hash: &str,
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-    cipher: &Cipher,
-) -> Result<u64, String> {
-    let full = full_path(dir, hash);
+/// Image et vignette compressées (PNG), en mémoire seulement : à chiffrer avant écriture.
+pub struct Encoded {
+    full: Vec<u8>,
+    thumb: Vec<u8>,
+}
+
+impl Encoded {
+    pub fn size(&self) -> usize {
+        self.full.len() + self.thumb.len()
+    }
+}
+
+/// Compresse l'image et sa vignette (la partie lente), sans avoir besoin de la clé.
+pub fn encode(width: u32, height: u32, rgba: Vec<u8>) -> Result<Encoded, String> {
     let img = RgbaImage::from_raw(width, height, rgba).ok_or("données d'image incohérentes")?;
+    let full = encode_png(&img)?;
+    let thumb = if width.max(height) > THUMB_MAX {
+        encode_png(&image::imageops::resize(
+            &img,
+            (width * THUMB_MAX / width.max(height)).max(1),
+            (height * THUMB_MAX / width.max(height)).max(1),
+            FilterType::Triangle,
+        ))?
+    } else {
+        full.clone()
+    };
+    Ok(Encoded { full, thumb })
+}
+
+/// Chiffre et écrit l'image et sa vignette ; renvoie la taille du fichier.
+/// Les fichiers déjà présents ne sont pas réécrits.
+pub fn write(dir: &Path, hash: &str, image: &Encoded, cipher: &Cipher) -> Result<u64, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    if !full.exists() {
-        write_encrypted(&full, &encode_png(&img)?, cipher, &Variant::Full.aad(hash))?;
+    for (variant, png) in [(Variant::Full, &image.full), (Variant::Thumb, &image.thumb)] {
+        let target = path(dir, hash, variant);
+        if !target.exists() {
+            write_encrypted(&target, png, cipher, &variant.aad(hash))?;
+        }
     }
-    let thumb = thumb_path(dir, hash);
-    if !thumb.exists() {
-        let small = if width.max(height) > THUMB_MAX {
-            image::imageops::resize(
-                &img,
-                (width * THUMB_MAX / width.max(height)).max(1),
-                (height * THUMB_MAX / width.max(height)).max(1),
-                FilterType::Triangle,
-            )
-        } else {
-            img
-        };
-        write_encrypted(
-            &thumb,
-            &encode_png(&small)?,
-            cipher,
-            &Variant::Thumb.aad(hash),
-        )?;
-    }
-    Ok(std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0))
+    Ok(stored_size(dir, hash).unwrap_or(0))
 }
 
 fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {

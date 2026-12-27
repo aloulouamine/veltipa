@@ -14,6 +14,8 @@ tabs.navigate,"Légende des raccourcis clavier en bas (un ou deux mots, très co
 tabs.duplicate,Message d'erreur affiché après « Non enregistré : … »,This content is already in this tab.,Ce contenu existe déjà dans cet onglet.,هذا المحتوى موجود بالفعل في هذا التبويب.,,,
 tabs.unavailable,Message d'erreur affiché après « Non enregistré : … »,Database unavailable,Base de données indisponible,قاعدة البيانات غير متاحة,,,
 tabs.save_failed,Message bref affiché 2 à 5 s en bas de la fenêtre,Not saved: {error},Non enregistré : {error},لم يُحفظ: {error},,,
+tabs.empty_name,Message d'erreur affiché après « Non enregistré : … »,Enter a tab name.,Saisissez un nom d'onglet.,أدخل اسم علامة التبويب.,,,"Reste de l'interface : « تبويب », ici « علامة التبويب »"
+tabs.unsaved,"Message bref affiché 2 à 5 s en bas de la fenêtre, après Échap dans l'éditeur de texte",Unsaved changes. Choose Save to keep them or Cancel to discard them.,Modifications non enregistrées. Choisissez Enregistrer pour les garder ou Annuler pour les abandonner.,تغييرات غير محفوظة. اختر حفظ للاحتفاظ بها أو إلغاء لتجاهلها.,,,Reprendre les noms exacts des boutons Enregistrer et Annuler
 tabs.locked,Avertissement dans un onglet et dans la confirmation de suppression,Locked items that cannot be decrypted: {n},"Éléments verrouillés, impossibles à déchiffrer : {n}",عناصر مقفلة يتعذّر فك تشفيرها: {n},,,
 tabs.mark_text_only,Message bref affiché 2 à 5 s en bas de la fenêtre,Only text can be marked as a password here,"Ici, seul un texte peut être un mot de passe",هنا يمكن تعليم النصوص فقط ككلمة سر,,,
 app.title,Titre en haut de la fenêtre,Clipboard,Presse-papiers,الحافظة,,,
@@ -39,6 +41,9 @@ toast.copied_press_v,Message bref affiché 2 à 5 s en bas de la fenêtre,Copied
 toast.copied,Message bref affiché 2 à 5 s en bas de la fenêtre,Copied to clipboard,Copié dans le presse-papiers,تم النسخ إلى الحافظة,,,
 toast.marked_password,Message bref affiché 2 à 5 s en bas de la fenêtre,Marked as password: encrypted and hidden,Marqué comme mot de passe : chiffré et masqué,تم التعليم ككلمة سر: مشفّرة ومخفية,,,
 toast.shown_plain,Message bref affiché 2 à 5 s en bas de la fenêtre,Shown in plain text,Affiché en clair,معروضة كنص عادي,,,
+toast.clear_text_remains,Message bref affiché 2 à 5 s en bas de la fenêtre,Old unencrypted text may remain in the database files.,Un ancien texte en clair peut rester dans les fichiers de la base.,قد يبقى نص قديم غير مشفّر في ملفات قاعدة البيانات.,,,
+toast.item_changed,Message bref affiché 2 à 5 s en bas de la fenêtre,The item changed in the meantime. Try again.,L'élément a changé entre-temps. Réessayez.,تغيّر العنصر في هذه الأثناء. حاول مرة أخرى.,,,
+toast.mark_failed,Message bref affiché 2 à 5 s en bas de la fenêtre,"Not marked as password, item left unchanged: {error}","Non marqué comme mot de passe, élément inchangé : {error}",لم يتم التعليم ككلمة سر، وبقي العنصر كما هو: {error},,,
 toast.probable_encrypted,Message bref affiché 2 à 5 s en bas de la fenêtre,{n} probable password(s) encrypted and hidden,{n} mot(s) de passe probable(s) chiffré(s) et masqué(s),تم تشفير وإخفاء {n} من كلمات السر المحتملة,,,
 toast.probable_removed,Message bref affiché 2 à 5 s en bas de la fenêtre,{n} probable password(s) removed,{n} mot(s) de passe probable(s) supprimé(s),تم حذف {n} من كلمات السر المحتملة,,,
 toast.login_needs_approval,Message bref affiché 2 à 5 s en bas de la fenêtre,Approve in System Settings → General → Login Items,À valider dans Réglages → Général → Ouverture,وافق عليه في إعدادات النظام ← عام ← عناصر تسجيل الدخول,,,Reprendre les noms exacts des menus de macOS en arabe

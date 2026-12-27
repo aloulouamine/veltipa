@@ -2,10 +2,10 @@
 //! (réécriture de SQLite en Rust, fichier compatible SQLite).
 //!
 //! Toute la base vit dans un thread dédié : l'interface et la surveillance du
-//! presse-papiers lui envoient des commandes par canal. Celles de l'historique ne
-//! bloquent jamais l'appelant ; celles des onglets (`Store::tabs`) attendent la réponse
-//! de la base. Tout accès SQL est confiné à ce module, ce qui permet de changer de
-//! moteur (rusqlite…) sans toucher au reste.
+//! presse-papiers lui envoient des commandes par canal. Les copies et suppressions
+//! ne bloquent jamais l'appelant ; les onglets et le marquage attendent une réponse
+//! sans garder le verrou de l'historique. Tout accès SQL est confiné à ce module, ce
+//! qui permet de changer de moteur (rusqlite…) sans toucher au reste.
 //!
 //! Les mots de passe (`Item::sensitive`) sont chiffrés avant d'être écrits
 //! (voir `crypto`) avec une clé obtenue *à la demande* auprès d'un fournisseur
@@ -17,23 +17,29 @@ use crate::crypto::{self, Cipher, Key};
 use crate::history::{Item, ItemKind};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 /// Plafond de lecture au démarrage ; les limites choisies sont appliquées ensuite.
 const LOAD_LIMIT: usize = 100_000;
+/// Délai généreux : le trousseau peut demander une autorisation à l'utilisateur.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Fournit la clé de chiffrement (appelé au plus une fois, au premier besoin).
 pub type KeyProvider = Box<dyn FnMut() -> Result<Key, String> + Send>;
 
+/// Un résultat par remplacement, dans l'ordre demandé.
+type Replaced = Vec<Result<(), String>>;
+
 enum Cmd {
     Upsert(Item),
-    Replace(Item, Item),
+    Replace(Vec<(Item, Item)>, Sender<Replaced>),
     Delete(Item),
     Clear,
-    Tabs(Option<TabEdit>, Sender<Result<Vec<Tab>, String>>),
+    Tabs(Option<TabEdit>, Sender<Result<(u64, Vec<Tab>), String>>),
     CleanupImage(String),
     Shutdown(Sender<()>),
 }
@@ -62,10 +68,11 @@ pub enum TabEdit {
     DeleteItem(i64),
 }
 
-/// Poignée vers le thread de la base. Clonable, envoi non bloquant sauf `tabs`.
+/// Poignée vers le thread de la base. Les commandes acquittées attendent hors verrou.
 #[derive(Clone)]
 pub struct Store {
     tx: Sender<Cmd>,
+    clear_text_may_remain: Arc<AtomicBool>,
 }
 
 static GLOBAL: OnceLock<Store> = OnceLock::new();
@@ -87,7 +94,12 @@ pub fn encryption_error() -> Option<String> {
 
 impl Store {
     /// Acknowledged writes: a failed pin must never look successfully saved.
+    #[cfg(test)]
     pub fn tabs(&self, edit: Option<TabEdit>) -> Result<Vec<Tab>, String> {
+        self.tabs_versioned(edit).map(|(_, tabs)| tabs)
+    }
+
+    pub fn tabs_versioned(&self, edit: Option<TabEdit>) -> Result<(u64, Vec<Tab>), String> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Cmd::Tabs(edit, tx))
@@ -107,20 +119,37 @@ impl Store {
         images_dir: Option<PathBuf>,
         keys: KeyProvider,
     ) -> Result<(Store, Vec<Item>), String> {
+        Self::open_within(OPEN_TIMEOUT, db_path, legacy_json, images_dir, keys)
+    }
+
+    fn open_within(
+        timeout: Duration,
+        db_path: PathBuf,
+        legacy_json: Option<PathBuf>,
+        images_dir: Option<PathBuf>,
+        keys: KeyProvider,
+    ) -> Result<(Store, Vec<Item>), String> {
         if let Some(dir) = db_path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let (tx, rx) = mpsc::channel::<Cmd>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<Item>, String>>();
+        // Sans tampon : l'envoi échoue si l'ouverture a été abandonnée entre-temps.
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Vec<Item>, String>>(0);
+        let clear_text_may_remain = Arc::new(AtomicBool::new(false));
+        let flag = clear_text_may_remain.clone();
         thread::Builder::new()
             .name("storage".into())
-            .spawn(move || worker(db_path, legacy_json, images_dir, keys, rx, ready_tx))
+            .spawn(move || worker(db_path, legacy_json, images_dir, keys, flag, rx, ready_tx))
             .map_err(|e| e.to_string())?;
-        // Délai généreux : le trousseau peut demander une autorisation à l'utilisateur.
         let items = ready_rx
-            .recv_timeout(Duration::from_secs(120))
+            .recv_timeout(timeout)
             .map_err(|_| "la base ne répond pas".to_string())??;
-        let store = Store { tx };
+        // Le canal se ferme une fois le dossier des images nettoyé.
+        let _ = ready_rx.recv();
+        let store = Store {
+            tx,
+            clear_text_may_remain,
+        };
         let _ = GLOBAL.set(store.clone());
         Ok((store, items))
     }
@@ -129,9 +158,20 @@ impl Store {
         self.send(Cmd::Upsert(item.clone()));
     }
 
+    /// Vrai si un texte masqué peut subsister en clair dans les fichiers de la base :
+    /// nettoyage échoué, ou ligne en clair gardée faute de pouvoir la chiffrer.
+    pub fn clear_text_may_remain(&self) -> bool {
+        self.clear_text_may_remain.load(Ordering::Relaxed)
+    }
+
     /// Same content, stored differently (marked or unmarked): its image files are kept.
-    pub fn replace(&self, old: &Item, new: &Item) {
-        self.send(Cmd::Replace(old.clone(), new.clone()));
+    /// Enqueue while holding the history lock, then wait after releasing it.
+    pub fn replace_pending(&self, pairs: Vec<(Item, Item)>) -> Result<Receiver<Replaced>, String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Cmd::Replace(pairs, tx))
+            .map_err(|e| e.to_string())?;
+        Ok(rx)
     }
 
     pub fn delete(&self, item: &Item) {
@@ -178,8 +218,9 @@ fn worker(
     legacy_json: Option<PathBuf>,
     images_dir: Option<PathBuf>,
     keys: KeyProvider,
+    clear_text_may_remain: Arc<AtomicBool>,
     rx: Receiver<Cmd>,
-    ready: Sender<Result<Vec<Item>, String>>,
+    ready: SyncSender<Result<Vec<Item>, String>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -198,6 +239,7 @@ fn worker(
             return;
         }
     };
+    db.clear_text_may_remain = clear_text_may_remain;
     match rt.block_on(db.has_encrypted_rows()) {
         Ok(found) => {
             let _ = ENCRYPTED_ROWS.set(found);
@@ -206,23 +248,43 @@ fn worker(
     }
     match rt.block_on(db.load_initial(&db_path, legacy_json.as_deref())) {
         Ok(items) => {
-            let _ = ready.send(Ok(items));
+            if ready.send(Ok(items)).is_err() {
+                log::warn!("ouverture de la base abandonnée : images de la session conservées");
+                return;
+            }
+            // Before the watcher starts writing files, recover deferred cleanup
+            // and interrupted pin copies. Each folder has independent ownership.
+            if let Some(dir) = &images_dir {
+                rt.block_on(db.sweep_images(dir, &["items"]));
+            }
+            drop(ready);
         }
         Err(e) => {
             let _ = ready.send(Err(e));
             return;
         }
     }
+    rt.block_on(db.scrub_if_pending());
+    // Pinned secrets may prompt for the key. History is already available so
+    // the UI and watcher can start; only this worker writes pinned files.
+    if let Some(dir) = &images_dir {
+        rt.block_on(db.sweep_images(&crate::media::pinned_dir(dir), &["pinned_items"]));
+    }
     let mut shutdown_ack = None;
+    let mut tabs_revision = 0;
     for cmd in rx.iter() {
         let result = match cmd {
             Cmd::Upsert(item) => rt.block_on(db.upsert(&item)),
-            Cmd::Replace(old, new) => rt.block_on(async {
-                db.delete(&old).await?;
-                db.upsert(&new).await
-            }),
+            Cmd::Replace(pairs, ack) => {
+                let mut results = Vec::with_capacity(pairs.len());
+                for (old, new) in &pairs {
+                    results.push(rt.block_on(db.upsert_replacing(new, Some(old))));
+                }
+                let _ = ack.send(results);
+                Ok(())
+            }
             Cmd::Delete(item) => {
-                let r = rt.block_on(db.delete(&item));
+                let r = rt.block_on(db.delete(&item)).map(|_| ());
                 if r.is_ok() && item.kind == ItemKind::Image {
                     if let Some(dir) = &images_dir {
                         rt.block_on(db.release_images(dir, [item.text]));
@@ -234,7 +296,7 @@ fn worker(
                 let r = rt.block_on(db.exec("DELETE FROM items"));
                 if r.is_ok() {
                     if let Some(dir) = &images_dir {
-                        rt.block_on(db.sweep_images(dir));
+                        rt.block_on(db.sweep_images(dir, &["items"]));
                     }
                 }
                 r
@@ -242,11 +304,11 @@ fn worker(
             Cmd::Tabs(edit, ack) => {
                 let result = rt.block_on(async {
                     if let Some(edit) = edit {
-                        let (hashes, _) = db.image_refs(&["items", "pinned_items"]).await?;
                         // The chooser may outlive the history entry (expiry/eviction).
                         // Do not save an image whose last owner already released it.
                         if let TabEdit::Pin(_, item) = &edit {
                             if item.kind == ItemKind::Image {
+                                let (hashes, _) = db.image_refs(&["items"]).await?;
                                 let incomplete = images_dir.as_ref().is_some_and(|dir| {
                                     !crate::media::full_path(dir, &item.text).is_file()
                                         || !crate::media::thumb_path(dir, &item.text).is_file()
@@ -254,19 +316,27 @@ fn worker(
                                 if !hashes.contains(&item.text) || incomplete {
                                     return Err(t!("row.missing").into());
                                 }
+                                if let Some(dir) = &images_dir {
+                                    if let Err(e) = crate::media::copy_to_pinned(dir, &item.text) {
+                                        db.sweep_images(&crate::media::pinned_dir(dir), &["pinned_items"]).await;
+                                        return Err(e);
+                                    }
+                                }
                             }
                         }
-                        db.edit_tab(edit).await?;
+                        let result = db.edit_tab(edit).await;
                         if let Some(dir) = &images_dir {
-                            db.release_images(dir, hashes).await;
+                            db.sweep_images(&crate::media::pinned_dir(dir), &["pinned_items"]).await;
                         }
+                        result?;
                     }
                     let tabs = db.tabs().await?;
                     let locked: usize = tabs.iter().map(|t| t.locked).sum();
                     if locked > 0 {
                         log::warn!("{locked} élément(s) épinglé(s) non déchiffrable(s) (clé absente ou différente) : conservés");
                     }
-                    Ok(tabs)
+                    tabs_revision += 1;
+                    Ok((tabs_revision, tabs))
                 });
                 let _ = ack.send(result);
                 Ok(())
@@ -285,6 +355,7 @@ fn worker(
         if let Err(e) = result {
             log::error!("écriture en base échouée : {e}");
         }
+        rt.block_on(db.scrub_if_pending());
     }
     drop(db);
     drop(rt);
@@ -298,6 +369,12 @@ struct Db {
     keys: KeyProvider,
     /// Résultat mis en cache : on ne redemande pas la clé (ni l'autorisation) à chaque fois.
     cipher: Option<Result<Cipher, String>>,
+    /// Copie en mémoire de la table `pending_scrub` : du texte en clair a été
+    /// remplacé et la base n'a pas encore été reconstruite.
+    scrub_pending: bool,
+    /// La ligne en clair d'un élément masqué a été gardée faute de pouvoir la chiffrer.
+    clear_row_kept: bool,
+    clear_text_may_remain: Arc<AtomicBool>,
 }
 
 /// Ligne brute lue en base.
@@ -314,6 +391,8 @@ impl Db {
     async fn open(path: &Path, keys: KeyProvider) -> Result<Db, String> {
         let path_str = path.to_str().ok_or("chemin de base non UTF-8")?;
         let database = turso::Builder::new_local(path_str)
+            // Rebuild free/overflow pages when formerly plain text becomes secret.
+            .experimental_vacuum(true)
             .build()
             .await
             .map_err(|e| format!("ouverture de {path_str} : {e}"))?;
@@ -332,10 +411,13 @@ impl Db {
         )
         .await
         .map_err(|e| format!("création du schéma : {e}"))?;
-        let db = Db {
+        let mut db = Db {
             conn,
             keys,
             cipher: None,
+            scrub_pending: false,
+            clear_row_kept: false,
+            clear_text_may_remain: Arc::default(),
         };
         db.add_column_if_missing("sensitive", "INTEGER NOT NULL DEFAULT 0")
             .await?;
@@ -355,7 +437,62 @@ impl Db {
         .await?;
         db.exec("CREATE INDEX IF NOT EXISTS pinned_items_tab ON pinned_items (tab_id, id)")
             .await?;
+        db.exec("CREATE TABLE IF NOT EXISTS pending_scrub (id INTEGER PRIMARY KEY)")
+            .await?;
+        db.scrub_pending = db.has_pending_scrub().await?;
         Ok(db)
+    }
+
+    async fn has_pending_scrub(&self) -> Result<bool, String> {
+        let mut rows = self
+            .conn
+            .query("SELECT id FROM pending_scrub LIMIT 1", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows.next().await.map_err(|e| e.to_string())?.is_some())
+    }
+
+    /// À écrire dans la même transaction que le remplacement du texte en clair.
+    async fn record_pending_scrub(&self) -> Result<(), String> {
+        self.exec("INSERT OR IGNORE INTO pending_scrub (id) VALUES (1)")
+            .await
+    }
+
+    /// Reconstruit la base si du texte en clair a été remplacé. Un échec ne remet pas
+    /// en cause les écritures validées : il est signalé, puis retenté.
+    async fn scrub_if_pending(&mut self) {
+        if !self.scrub_pending {
+            return;
+        }
+        let result = match self.scrub_plaintext().await {
+            Ok(()) => self.exec("DELETE FROM pending_scrub").await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &result {
+            log::warn!(
+                "ancien texte en clair peut-être encore présent, nettoyage à retenter : {e}"
+            );
+        }
+        self.scrub_pending = result.is_err();
+        self.clear_text_may_remain
+            .store(result.is_err() || self.clear_row_kept, Ordering::Relaxed);
+    }
+
+    fn report_clear_row_kept(&mut self) {
+        self.clear_row_kept = true;
+        self.clear_text_may_remain.store(true, Ordering::Relaxed);
+    }
+
+    async fn has_clear_row(&self, item: &Item) -> Result<bool, String> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id FROM items WHERE text = ?1 AND kind = ?2 LIMIT 1",
+                [item.text.as_str(), item.kind.as_str()],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows.next().await.map_err(|e| e.to_string())?.is_some())
     }
 
     async fn exec(&self, sql: &str) -> Result<(), String> {
@@ -417,9 +554,9 @@ impl Db {
         Ok((hashes, unreadable))
     }
 
-    /// Deletes the files of `hashes` that neither the history nor a tab references.
+    /// History files are owned only by history; pins have their own directory.
     async fn release_images(&mut self, dir: &Path, hashes: impl IntoIterator<Item = String>) {
-        match self.image_refs(&["items", "pinned_items"]).await {
+        match self.image_refs(&["items"]).await {
             Ok((owned, unreadable)) => {
                 for hash in hashes.into_iter().filter(|h| !owned.contains(h)) {
                     if unreadable == 0 {
@@ -435,9 +572,9 @@ impl Db {
         }
     }
 
-    /// Deletes every image file that no pinned item references.
-    async fn sweep_images(&mut self, dir: &Path) {
-        match self.image_refs(&["pinned_items"]).await {
+    /// Sweep only when every reference belonging to this directory is readable.
+    async fn sweep_images(&mut self, dir: &Path, tables: &[&str]) {
+        match self.image_refs(tables).await {
             Ok((pinned, 0)) => crate::media::remove_except(dir, &pinned),
             Ok((_, unreadable)) => {
                 log::warn!("images conservées : {unreadable} image(s) épinglée(s) illisible(s)")
@@ -507,30 +644,66 @@ impl Db {
         Ok(tabs)
     }
 
-    async fn write_pin(&mut self, tab: i64, id: Option<i64>, item: &Item) -> Result<(), String> {
+    async fn write_pin(
+        &mut self,
+        tab: i64,
+        old: Option<&PinnedItem>,
+        item: &Item,
+    ) -> Result<(), String> {
         let stored = if item.sensitive {
             self.cipher()?.encrypt(&item.text)?
         } else {
             item.text.clone()
         };
-        let sql = match id {
-            Some(id) => format!("UPDATE pinned_items SET text = ?1, copied_at = {}, sensitive = {}, kind = ?2, meta = ?3 WHERE id = {id}", item.copied_at, i32::from(item.sensitive)),
+        let sql = match old {
+            Some(PinnedItem { id, .. }) => format!("UPDATE pinned_items SET text = ?1, copied_at = {}, sensitive = {}, kind = ?2, meta = ?3 WHERE id = {id}", item.copied_at, i32::from(item.sensitive)),
             None => format!("INSERT INTO pinned_items (tab_id, text, copied_at, sensitive, kind, meta) VALUES ({tab}, ?1, {}, {}, ?2, ?3)", item.copied_at, i32::from(item.sensitive)),
         };
-        self.conn
-            .execute(
-                &sql,
-                [stored.as_str(), item.kind.as_str(), item.meta.as_str()],
-            )
+        let hides_clear_text = item.sensitive && old.is_some_and(|p| !p.item.sensitive);
+        self.exec("BEGIN").await?;
+        let result = async {
+            self.conn
+                .execute(
+                    &sql,
+                    [stored.as_str(), item.kind.as_str(), item.meta.as_str()],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if hides_clear_text {
+                self.record_pending_scrub().await?;
+            }
+            Ok(())
+        }
+        .await;
+        self.exec(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
+            .await?;
+        self.scrub_pending |= result.is_ok() && hides_clear_text;
+        result
+    }
+
+    async fn scrub_plaintext(&self) -> Result<(), String> {
+        self.exec("VACUUM").await?;
+        self.checkpoint().await
+    }
+
+    async fn checkpoint(&self) -> Result<(), String> {
+        let mut rows = self
+            .conn
+            .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
             .await
             .map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+            if !matches!(row.get_value(0), Ok(turso::Value::Integer(0))) {
+                return Err("database checkpoint busy".into());
+            }
+        }
         Ok(())
     }
 
     async fn edit_tab(&mut self, edit: TabEdit) -> Result<(), String> {
         match edit {
             TabEdit::Add(name) | TabEdit::Rename(_, name) if name.trim().is_empty() => {
-                Err("empty tab name".into())
+                Err(t!("tabs.empty_name").into())
             }
             TabEdit::Add(name) => {
                 self.conn
@@ -572,7 +745,7 @@ impl Db {
                 {
                     if item.sensitive && !old.item.sensitive {
                         item.copied_at = old.item.copied_at;
-                        self.write_pin(tab_id, Some(old.id), &item).await?;
+                        self.write_pin(tab_id, Some(old), &item).await?;
                     }
                     return Ok(());
                 }
@@ -580,9 +753,9 @@ impl Db {
             }
             TabEdit::UpdateItem(id, item) => {
                 let tabs = self.tabs().await?;
-                let tab = tabs
+                let (tab, old) = tabs
                     .iter()
-                    .find(|t| t.items.iter().any(|p| p.id == id))
+                    .find_map(|t| Some((t, t.items.iter().find(|p| p.id == id)?)))
                     .ok_or("missing item")?;
                 if tab
                     .items
@@ -591,7 +764,7 @@ impl Db {
                 {
                     return Err(t!("tabs.duplicate").into());
                 }
-                self.write_pin(tab.id, Some(id), &item).await
+                self.write_pin(tab.id, Some(old), &item).await
             }
             TabEdit::DeleteItem(id) => {
                 self.exec(&format!("DELETE FROM pinned_items WHERE id = {id}"))
@@ -701,6 +874,10 @@ impl Db {
                         .cipher()
                         .and_then(|c| Ok((c.encrypt(&row.text)?, c.fingerprint(&row.text))));
                     if let Ok((enc, fp)) = sealed {
+                        if !self.scrub_pending {
+                            self.record_pending_scrub().await?;
+                            self.scrub_pending = true;
+                        }
                         let sql = format!(
                             "UPDATE items SET text = ?1, fingerprint = ?2 WHERE id = {}",
                             row.id
@@ -710,6 +887,8 @@ impl Db {
                             .await
                             .map_err(|e| e.to_string())?;
                         upgraded += 1;
+                    } else {
+                        self.report_clear_row_kept();
                     }
                 }
                 row.text
@@ -725,10 +904,6 @@ impl Db {
         }
         if upgraded > 0 {
             log::info!("{upgraded} mot(s) de passe stocké(s) en clair désormais chiffré(s)");
-            // Purge les anciennes pages contenant le texte en clair (si pris en charge).
-            if let Err(e) = self.exec("VACUUM").await {
-                log::warn!("VACUUM indisponible ({e}) : d'anciennes données peuvent subsister");
-            }
         }
         if undecryptable > 0 {
             log::warn!("{undecryptable} mot(s) de passe non déchiffrable(s) (clé absente ou différente) : masqués");
@@ -737,11 +912,20 @@ impl Db {
     }
 
     async fn upsert(&mut self, item: &Item) -> Result<(), String> {
+        let result = self.upsert_replacing(item, None).await;
+        if result.is_err() && item.sensitive && self.has_clear_row(item).await.unwrap_or(true) {
+            self.report_clear_row_kept();
+        }
+        if item.sensitive {
+            return result.map_err(|e| format!("mot de passe gardé en mémoire seulement : {e}"));
+        }
+        result
+    }
+
+    async fn upsert_replacing(&mut self, item: &Item, old: Option<&Item>) -> Result<(), String> {
         // Préparer la ligne : chiffrée pour un mot de passe, en clair sinon.
         let (stored, fingerprint) = if item.sensitive {
-            let c = self
-                .cipher()
-                .map_err(|e| format!("mot de passe gardé en mémoire seulement : {e}"))?;
+            let c = self.cipher()?;
             (c.encrypt(&item.text)?, Some(c.fingerprint(&item.text)))
         } else {
             (item.text.clone(), None)
@@ -750,6 +934,13 @@ impl Db {
         // Supprimer puis réinsérer : l'élément prend un nouvel id, donc remonte en tête.
         self.exec("BEGIN").await?;
         let result = async {
+            let mut clear_rows = 0;
+            if let Some(old) = old {
+                clear_rows += self.delete(old).await?;
+            } else if !item.sensitive {
+                // A newer copy can follow a pending mark before its UI result.
+                self.delete(item).await?;
+            }
             match &fingerprint {
                 Some(fp) => {
                     self.conn
@@ -757,7 +948,8 @@ impl Db {
                         .await
                         .map_err(|e| e.to_string())?;
                     // Ancienne copie en clair du même texte (avant qu'il soit marqué).
-                    self.conn
+                    clear_rows += self
+                        .conn
                         .execute("DELETE FROM items WHERE text = ?1", [item.text.as_str()])
                         .await
                         .map_err(|e| e.to_string())?;
@@ -790,16 +982,22 @@ impl Db {
                         .map_err(|e| e.to_string())?;
                 }
             }
-            Ok::<(), String>(())
+            let hides_clear_text = item.sensitive && clear_rows > 0;
+            if hides_clear_text {
+                self.record_pending_scrub().await?;
+            }
+            Ok::<bool, String>(hides_clear_text)
         }
         .await;
         self.exec(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
             .await?;
-        result
+        self.scrub_pending |= result?;
+        Ok(())
     }
 
-    async fn delete(&mut self, item: &Item) -> Result<(), String> {
-        if item.sensitive {
+    /// Renvoie le nombre de lignes en clair supprimées.
+    async fn delete(&mut self, item: &Item) -> Result<u64, String> {
+        if item.sensitive || matches!(&self.cipher, Some(Ok(_))) {
             if let Ok(fp) = self.cipher().map(|c| c.fingerprint(&item.text)) {
                 self.conn
                     .execute("DELETE FROM items WHERE fingerprint = ?1", [fp.as_str()])
@@ -814,7 +1012,6 @@ impl Db {
                 [item.text.as_str(), item.kind.as_str()],
             )
             .await
-            .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
@@ -845,6 +1042,535 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::History;
+    use crate::logging::LockExt;
+    use std::sync::Mutex;
+
+    fn shared_history(store: &Store, items: Vec<Item>) -> Arc<Mutex<History>> {
+        Arc::new(Mutex::new(History::with_store(store.clone(), items)))
+    }
+
+    fn mark_first(history: &Arc<Mutex<History>>, sensitive: bool) -> Result<bool, String> {
+        let first = history.lock_safe().items()[0].clone();
+        History::set_sensitive_shared(history, &first, sensitive)
+    }
+
+    #[test]
+    fn abandoned_open_keeps_the_images_of_the_running_session() {
+        let dir = temp_dir("abandoned-open");
+        let path = dir.join("h.db");
+        let images = dir.join("images");
+        let k = [6; 32];
+        let (store, _) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+        store.upsert(&secret("protected", 1));
+        store.close(Duration::from_secs(5));
+
+        let (answer_tx, answer_rx) = mpsc::channel::<()>();
+        let (alive_tx, alive_rx) = mpsc::channel::<()>();
+        let opened = Store::open_within(
+            Duration::from_millis(50),
+            path,
+            None,
+            Some(images.clone()),
+            Box::new(move || {
+                let _worker_alive = &alive_tx;
+                answer_rx.recv().unwrap();
+                Ok(k)
+            }),
+        );
+        assert!(opened.is_err());
+        let saved = crate::media::save_rgba(&images, 4, 4, vec![3; 64], &Cipher::new(&k)).unwrap();
+        answer_tx.send(()).unwrap();
+        assert_eq!(
+            alive_rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the abandoned worker must stop"
+        );
+        assert!(crate::media::full_path(&images, &saved.hash).is_file());
+        assert!(crate::media::thumb_path(&images, &saved.hash).is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_sweep_keeps_a_referenced_plain_image_until_encryption() {
+        let dir = temp_dir("referenced-legacy-image");
+        let path = dir.join("h.db");
+        let images = dir.join("images");
+        let legacy = images.join("legacy.png");
+        let json = dir.join("history.json");
+        std::fs::create_dir_all(&images).unwrap();
+        image::RgbaImage::from_raw(4, 2, vec![17; 32])
+            .unwrap()
+            .save(&legacy)
+            .unwrap();
+        std::fs::write(
+            &json,
+            serde_json::json!({
+                "version": 1,
+                "items": [{
+                    "text": "legacy",
+                    "copied_at": 1,
+                    "sensitive": false,
+                    "kind": "image",
+                    "meta": "4 × 2"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let key = [6; 32];
+        let (store, items) =
+            Store::open(path, Some(json), Some(images.clone()), keys(key)).unwrap();
+        store.tabs(None).unwrap(); // barrier: the startup sweep has completed
+        assert_eq!(items.len(), 1);
+        assert!(
+            legacy.is_file(),
+            "the sweep must keep a referenced clear image"
+        );
+
+        let cipher = Cipher::new(&key);
+        assert_eq!(crate::media::migrate_plain(&images, &cipher), 1);
+        assert!(
+            !legacy.exists(),
+            "the clear image is removed after encryption"
+        );
+        let (width, height, _) =
+            crate::media::load_rgba(&images, "legacy", crate::media::Variant::Full, &cipher)
+                .unwrap();
+        assert_eq!(
+            (width, height),
+            (4, 2),
+            "the encrypted image remains readable"
+        );
+
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_recovers_deferred_image_cleanup_only_with_readable_references() {
+        let dir = temp_dir("deferred-cleanup");
+        let path = dir.join("h.db");
+        let images = dir.join("images");
+        let k = [6; 32];
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
+        let save = |shade, sensitive| {
+            let saved =
+                crate::media::save_rgba(&images, 4, 4, vec![shade; 64], &Cipher::new(&k)).unwrap();
+            Item {
+                text: saved.hash,
+                kind: ItemKind::Image,
+                sensitive,
+                ..Default::default()
+            }
+        };
+        let protected = save(1, true);
+        let deleted = save(2, false);
+        store.upsert(&protected);
+        store.upsert(&deleted);
+        let tab = store.tabs(Some(TabEdit::Add("Protected".into()))).unwrap()[0].id;
+        store
+            .tabs(Some(TabEdit::Pin(tab, protected.clone())))
+            .unwrap();
+        store.close(Duration::from_secs(5));
+        let pinned = crate::media::pinned_dir(&images);
+        let orphan = crate::media::full_path(&pinned, "interrupted-copy");
+        std::fs::write(&orphan, b"encrypted partial copy").unwrap();
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            Some(images.clone()),
+            Box::new(|| Err("refused".into())),
+        )
+        .unwrap();
+        store.delete(&deleted);
+        store.close(Duration::from_secs(5));
+        let deleted_file = crate::media::full_path(&images, &deleted.text);
+        assert!(deleted_file.exists());
+        assert!(orphan.exists(), "unreadable pins prevent sweeping");
+        let (store, _) =
+            Store::open(path.clone(), None, Some(images.clone()), keys([5; 32])).unwrap();
+        assert!(
+            deleted_file.exists(),
+            "wrong key also preserves every unknown reference"
+        );
+        assert!(orphan.exists());
+        store.close(Duration::from_secs(5));
+        let (store, _) = Store::open(path, None, Some(images.clone()), keys(k)).unwrap();
+        store.tabs(None).unwrap(); // pinned startup cleanup runs after history becomes available
+        assert!(
+            !deleted_file.exists(),
+            "startup catches up after key access returns"
+        );
+        assert!(!orphan.exists(), "interrupted pinned copies are swept too");
+        assert!(crate::media::full_path(&images, &protected.text).exists());
+        assert!(crate::media::full_path(&pinned, &protected.text).exists());
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_image_copy_never_commits_a_pin() {
+        let dir = temp_dir("failed-pin-copy");
+        let images = dir.join("images");
+        let pinned = dir.join("pinned-images");
+        let (store, _) =
+            Store::open(dir.join("h.db"), None, Some(images.clone()), keys([9; 32])).unwrap();
+        let saved =
+            crate::media::save_rgba(&images, 4, 4, vec![7; 64], &Cipher::new(&[9; 32])).unwrap();
+        let item = Item {
+            text: saved.hash.clone(),
+            kind: ItemKind::Image,
+            ..Default::default()
+        };
+        store.upsert(&item);
+        let tab = store.tabs(Some(TabEdit::Add("Pins".into()))).unwrap()[0].id;
+        // Full copy succeeds, thumbnail rename fails (simulates interrupted/failed pair).
+        let blocked = crate::media::thumb_path(&pinned, &saved.hash);
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(store.tabs(Some(TabEdit::Pin(tab, item.clone()))).is_err());
+        assert!(store.tabs(None).unwrap()[0].items.is_empty());
+        assert!(!crate::media::full_path(&pinned, &saved.hash).exists());
+        std::fs::remove_dir(blocked).unwrap();
+        store.tabs(Some(TabEdit::Pin(tab, item))).unwrap();
+        assert!(crate::media::full_path(&pinned, &saved.hash).is_file());
+        assert!(crate::media::thumb_path(&pinned, &saved.hash).is_file());
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_images_survive_legacy_history_folder_cleanup() {
+        let dir = temp_dir("legacy-pin-images");
+        let images = dir.join("images");
+        let pinned = dir.join("pinned-images");
+        let path = dir.join("h.db");
+        let k = [9; 32];
+        let cipher = Cipher::new(&k);
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
+        let saved = crate::media::save_rgba(&images, 4, 4, vec![7; 64], &cipher).unwrap();
+        let item = Item {
+            text: saved.hash.clone(),
+            kind: ItemKind::Image,
+            ..Default::default()
+        };
+        store.upsert(&item);
+        let tab = store.tabs(Some(TabEdit::Add("Pins".into()))).unwrap()[0].id;
+        store.tabs(Some(TabEdit::Pin(tab, item))).unwrap();
+        assert!(crate::media::full_path(&pinned, &saved.hash).is_file());
+        store.close(Duration::from_secs(5));
+        // 0.5.0 deletes this entire folder without knowing about tabs.
+        crate::media::remove_except(&images, &HashSet::new());
+        let (store, _) = Store::open(path, None, Some(images), keys(k)).unwrap();
+        assert_eq!(store.tabs(None).unwrap()[0].items.len(), 1);
+        for variant in [crate::media::Variant::Full, crate::media::Variant::Thumb] {
+            assert!(crate::media::load_rgba(&pinned, &saved.hash, variant, &cipher).is_ok());
+        }
+        store.tabs(Some(TabEdit::Delete(tab))).unwrap();
+        assert!(!crate::media::full_path(&pinned, &saved.hash).exists());
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn marking_scrubs_plaintext_from_database_and_wal_even_when_fragmented() {
+        for pinned in [false, true] {
+            let dir = temp_dir(if pinned { "scrub-pin" } else { "scrub-history" });
+            let path = dir.join("history.db");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut db = Db::open(&path, keys([8; 32])).await.unwrap();
+                let marker = "unique-old-plaintext-needle-8e513b7c";
+                let plain = Item::text(marker.repeat(600), 1, false);
+                // Force overflow pages and free pages, including an older deleted copy.
+                for n in 0..24 {
+                    db.upsert(&Item::text(
+                        format!("filler{n}{}", "x".repeat(9000)),
+                        n,
+                        false,
+                    ))
+                    .await
+                    .unwrap();
+                }
+                db.upsert(&plain).await.unwrap();
+                db.checkpoint().await.unwrap();
+                db.delete(&plain).await.unwrap();
+                db.exec("DELETE FROM items WHERE copied_at % 2 = 0")
+                    .await
+                    .unwrap();
+                db.checkpoint().await.unwrap();
+                let mut secret = plain.clone();
+                secret.sensitive = true;
+                if pinned {
+                    db.edit_tab(TabEdit::Add("Secrets".into())).await.unwrap();
+                    db.edit_tab(TabEdit::Pin(1, plain)).await.unwrap();
+                    let id = db.tabs().await.unwrap()[0].items[0].id;
+                    db.edit_tab(TabEdit::UpdateItem(id, secret)).await.unwrap();
+                } else {
+                    db.upsert(&plain).await.unwrap();
+                    db.upsert_replacing(&secret, Some(&plain)).await.unwrap();
+                }
+                db.scrub_if_pending().await;
+                assert!(!db.has_pending_scrub().await.unwrap());
+                for file in [&path, &path.with_extension("db-wal")] {
+                    let bytes = std::fs::read(file).unwrap_or_default();
+                    assert!(
+                        !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+                        "plaintext remains in {}, pinned={pinned}",
+                        file.display()
+                    );
+                }
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Une autre connexion, avec une lecture ouverte, empêche la reconstruction.
+    struct Raw {
+        rt: tokio::runtime::Runtime,
+        conn: turso::Connection,
+    }
+
+    impl Raw {
+        fn open(path: &Path) -> Raw {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let conn = rt.block_on(async {
+                turso::Builder::new_local(path.to_str().unwrap())
+                    .experimental_vacuum(true)
+                    .build()
+                    .await
+                    .unwrap()
+                    .connect()
+                    .unwrap()
+            });
+            Raw { rt, conn }
+        }
+
+        fn exec(&self, sql: &str) {
+            self.rt.block_on(self.conn.execute(sql, ())).unwrap();
+        }
+
+        fn int(&self, sql: &str) -> i64 {
+            self.rt.block_on(async {
+                let mut rows = self.conn.query(sql, ()).await.unwrap();
+                let mut value = None;
+                while let Some(row) = rows.next().await.unwrap() {
+                    if let Ok(turso::Value::Integer(v)) = row.get_value(0) {
+                        value = Some(v);
+                    }
+                }
+                value.unwrap()
+            })
+        }
+
+        fn block_rebuild(&self) {
+            self.exec("BEGIN");
+            self.int("SELECT count(*) FROM items");
+        }
+    }
+
+    /// Le numéro de schéma de SQLite augmente à chaque VACUUM.
+    fn rebuilds(path: &Path) -> i64 {
+        Raw::open(path).int("PRAGMA schema_version")
+    }
+
+    #[test]
+    fn failed_scrub_keeps_committed_writes_and_is_retried() {
+        for pinned in [false, true] {
+            for restart in [false, true] {
+                let dir = temp_dir(&format!("scrub-retry-{pinned}-{restart}"));
+                let path = dir.join("h.db");
+                let k = [8; 32];
+                let marker = "unique-clear-text-needle-51c7";
+                let plain = item(marker, 1);
+                let hidden = secret(marker, 1);
+                let (mut store, _) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+                let tab = store.tabs(Some(TabEdit::Add("Pins".into()))).unwrap()[0].id;
+                if pinned {
+                    store.tabs(Some(TabEdit::Pin(tab, plain))).unwrap();
+                } else {
+                    store.upsert(&plain);
+                    store.tabs(None).unwrap();
+                }
+                let history = shared_history(&store, vec![item(marker, 1)]);
+                let blocker = Raw::open(&path);
+                blocker.block_rebuild();
+                if pinned {
+                    let tabs = store.tabs(Some(TabEdit::Pin(tab, hidden))).unwrap();
+                    assert!(tabs[0].items[0].item.sensitive);
+                } else {
+                    assert_eq!(mark_first(&history, true), Ok(true));
+                }
+                store.tabs(None).unwrap();
+                assert!(store.clear_text_may_remain(), "the user must be told");
+                if restart {
+                    assert!(store.close(Duration::from_secs(5)));
+                    let (reopened, items) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+                    assert_eq!(items.len(), usize::from(!pinned));
+                    assert!(items.iter().all(|i| i.sensitive && i.text == marker));
+                    store = reopened;
+                    store.tabs(None).unwrap();
+                    assert!(
+                        store.clear_text_may_remain(),
+                        "still pending after a restart"
+                    );
+                }
+                blocker.exec("COMMIT");
+                drop(blocker);
+                store.upsert(&item("later copy", 2));
+                store.tabs(None).unwrap();
+                store.tabs(None).unwrap();
+                assert!(!store.clear_text_may_remain());
+                assert!(store.close(Duration::from_secs(5)));
+                assert!(!contains(&file_bytes(&path), marker));
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn older_clear_passwords_load_even_when_the_rebuild_fails() {
+        let dir = temp_dir("upgrade-scrub-fails");
+        let path = dir.join("h.db");
+        let marker = "older-clear-password-needle-7b";
+        let (store, _) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        store.close(Duration::from_secs(5));
+        let blocker = Raw::open(&path);
+        blocker.exec(&format!(
+            "INSERT INTO items (text, copied_at, sensitive) VALUES ('{marker}', 5, 1)"
+        ));
+        blocker.block_rebuild();
+        let (store, items) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        assert_eq!(items, vec![secret(marker, 5)]);
+        store.tabs(None).unwrap();
+        assert!(store.clear_text_may_remain());
+        store.close(Duration::from_secs(5));
+        blocker.exec("COMMIT");
+        drop(blocker);
+        let (store, items) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        assert_eq!(items.len(), 1);
+        store.close(Duration::from_secs(5));
+        assert!(!contains(&file_bytes(&path), marker));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn database_is_rebuilt_only_for_replaced_clear_text_and_once_per_batch() {
+        let dir = temp_dir("rebuild-count");
+        let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        let probable = ["Xk9#mL2$pQ8!vR", "Yt7#nK3$qW9!zB", "Zu6#bJ4$rE2!xC"];
+        for (at, text) in (1..).zip(probable) {
+            store.upsert(&item(text, at));
+        }
+        let tab = store.tabs(Some(TabEdit::Add("Pins".into()))).unwrap()[0].id;
+        store.close(Duration::from_secs(5));
+        let before = rebuilds(&path);
+
+        let (store, items) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        store.upsert(&secret("new secret", 10));
+        store.upsert(&secret("new secret", 11));
+        store
+            .tabs(Some(TabEdit::Pin(tab, secret("new pinned secret", 1))))
+            .unwrap();
+        store.close(Duration::from_secs(5));
+        assert_eq!(rebuilds(&path), before, "no clear text was replaced");
+
+        let (store, _) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
+        let history = shared_history(&store, items);
+        assert_eq!(History::reclassify_shared(&history, true), Ok(3));
+        store.close(Duration::from_secs(5));
+        assert_eq!(rebuilds(&path), before + 1);
+        let bytes = file_bytes(&path);
+        assert!(probable.iter().all(|text| !contains(&bytes, text)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn masked_items_whose_clear_row_stays_on_disk_are_reported() {
+        let refuse = || -> KeyProvider { Box::new(|| Err("refused".into())) };
+        let dir = temp_dir("kept-clear-row");
+        let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, None, refuse()).unwrap();
+        let ordinary = item("copied before", 1);
+        store.upsert(&ordinary);
+        let history = shared_history(&store, vec![ordinary.clone()]);
+        history.lock_safe().push_with("never stored".into(), true);
+        store.tabs(None).unwrap();
+        assert!(!store.clear_text_may_remain(), "nothing in clear on disk");
+        history.lock_safe().push_with("copied before".into(), true);
+        store.tabs(None).unwrap();
+        assert!(history.lock_safe().items()[0].sensitive);
+        assert!(store.clear_text_may_remain());
+        store.close(Duration::from_secs(5));
+
+        let (store, items) = Store::open(path.clone(), None, None, refuse()).unwrap();
+        assert_eq!(items, vec![ordinary], "the stored row is never deleted");
+        assert!(!store.clear_text_may_remain());
+        store.close(Duration::from_secs(5));
+
+        Raw::open(&path).exec("UPDATE items SET sensitive = 1");
+        let (store, items) = Store::open(path, None, None, refuse()).unwrap();
+        assert!(items[0].sensitive);
+        assert!(
+            store.clear_text_may_remain(),
+            "older clear password that cannot be encrypted"
+        );
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unmarking_without_key_saves_the_item_as_ordinary_text() {
+        let dir = temp_dir("unmark-no-key");
+        let path = dir.join("h.db");
+        let refuse: KeyProvider = Box::new(|| Err("refused".into()));
+        let (store, _) = Store::open(path.clone(), None, None, refuse).unwrap();
+        let detected = secret("wrongly detected", 1);
+        store.upsert(&detected);
+        let history = shared_history(&store, vec![detected]);
+        assert_eq!(mark_first(&history, false), Ok(true));
+        store.close(Duration::from_secs(5));
+        let (store, items) = Store::open(path, None, None, keys([7; 32])).unwrap();
+        assert_eq!(items, vec![item("wrongly detected", 1)]);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refused_key_keeps_history_marking_unchanged_on_disk_and_in_memory() {
+        let dir = temp_dir("refused-mark");
+        let path = dir.join("h.db");
+        let plain = Item::text("important ordinary text", 1, false);
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            None,
+            Box::new(|| Err("test refusal".into())),
+        )
+        .unwrap();
+        store.upsert(&plain);
+        let history = shared_history(&store, vec![plain.clone()]);
+        assert!(
+            mark_first(&history, true).is_err(),
+            "failed encryption must not mark the item"
+        );
+        assert!(!history.lock_safe().items()[0].sensitive);
+        store.close(Duration::from_secs(5));
+        let (store, items) = Store::open(path, None, None, keys([7; 32])).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, plain.text);
+        assert!(!items[0].sensitive);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn pinned_tabs_persist_in_insertion_order_and_do_not_change_history() {
@@ -909,7 +1635,7 @@ mod tests {
 
     #[test]
     fn pinned_secrets_are_acknowledged_encrypted_and_survive_history_cleanup() {
-        use crate::history::{History, Limits};
+        use crate::history::Limits;
         let k = crypto::generate_key();
         let dir = temp_dir("tabs-secrets");
         let path = dir.join("h.db");
@@ -924,14 +1650,17 @@ mod tests {
                 item("very long\npublic template\n", 1),
             )))
             .unwrap();
-        let mut h = History::with_store(store.clone(), vec![secret("other password", 1)]);
+        let history = shared_history(&store, vec![secret("other password", 1)]);
+        let mut h = history.lock_safe();
         assert_eq!(h.search_tab(Some(tab), "Pinned").len(), 0);
         assert_eq!(h.search_tab(Some(tab), "PUBLIC"), vec![1]);
         assert_eq!(h.search("public"), Vec::<usize>::new());
         assert_eq!(h.search_tab(Some(tab), "").len(), 2);
         assert_eq!(h.remove_sensitive(), 1);
         h.push_item(item("Xk9#mL2$pQ8!vR", 1));
-        assert_eq!(h.reclassify_probable_passwords(false), 1);
+        drop(h);
+        assert_eq!(History::reclassify_shared(&history, false), Ok(1));
+        let mut h = history.lock_safe();
         h.set_limits(
             Limits {
                 max_items: 1,
@@ -981,11 +1710,12 @@ mod tests {
     }
 
     #[test]
-    fn shared_images_live_until_the_last_history_or_tab_reference_is_removed() {
+    fn image_folders_have_independent_history_and_pin_ownership() {
         let k = crypto::generate_key();
         let dir = temp_dir("tabs-images");
         let images = dir.join("images");
         let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let saved =
             crate::media::save_rgba(&images, 4, 4, vec![255; 64], &Cipher::new(&k)).unwrap();
         let image = Item {
@@ -993,7 +1723,6 @@ mod tests {
             kind: ItemKind::Image,
             ..Default::default()
         };
-        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let a = store.tabs(Some(TabEdit::Add("A".into()))).unwrap()[0].id;
         let b = store.tabs(Some(TabEdit::Add("B".into()))).unwrap()[1].id;
         let pending = Item {
@@ -1014,23 +1743,30 @@ mod tests {
         store.clear();
         store.cleanup_image(&saved.hash); // encoder's orphan cleanup uses the same ownership check
         store.tabs(None).unwrap(); // barrier
-        let full = crate::media::full_path(&images, &saved.hash);
+        assert!(!crate::media::full_path(&images, &saved.hash).exists());
+        let pinned = crate::media::pinned_dir(&images);
+        let full = crate::media::full_path(&pinned, &saved.hash);
         assert!(full.exists());
         assert!(crate::media::load_rgba(
-            &images,
+            &pinned,
             &saved.hash,
             crate::media::Variant::Thumb,
             &Cipher::new(&k)
         )
         .is_ok());
         store.close(Duration::from_secs(5));
-        let (store, history) = Store::open(path, None, Some(images), keys(k)).unwrap();
+        let (store, history) = Store::open(path, None, Some(images.clone()), keys(k)).unwrap();
         assert!(history.is_empty());
         store.tabs(Some(TabEdit::Delete(a))).unwrap();
         assert!(full.exists(), "second tab owns the file");
+        crate::media::save_rgba(&images, 4, 4, vec![255; 64], &Cipher::new(&k)).unwrap();
         store.upsert(&image);
         store.tabs(Some(TabEdit::Delete(b))).unwrap();
-        assert!(full.exists(), "history owns the file");
+        assert!(!full.exists(), "last unpin releases only the pinned file");
+        assert!(
+            crate::media::full_path(&images, &saved.hash).exists(),
+            "history has its own file"
+        );
         store.delete(&image);
         store.tabs(None).unwrap();
         assert!(!full.exists(), "last reference releases the file");
@@ -1039,11 +1775,12 @@ mod tests {
     }
 
     #[test]
-    fn clearing_history_leaves_only_pinned_image_files() {
+    fn clearing_history_leaves_separate_pinned_image_files() {
         let k = crypto::generate_key();
         let dir = temp_dir("clear-images");
         let images = dir.join("images");
         let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let save = |shade: u8, sensitive: bool| {
             let saved =
                 crate::media::save_rgba(&images, 4, 4, vec![shade; 64], &Cipher::new(&k)).unwrap();
@@ -1062,13 +1799,13 @@ mod tests {
             names.sort();
             names
         };
-        let expected = |items: &[&Item]| {
+        let expected = |folder: &Path, items: &[&Item]| {
             let mut names: Vec<_> = items
                 .iter()
                 .flat_map(|i| {
                     [
-                        crate::media::full_path(&images, &i.text),
-                        crate::media::thumb_path(&images, &i.text),
+                        crate::media::full_path(folder, &i.text),
+                        crate::media::thumb_path(folder, &i.text),
                     ]
                 })
                 .collect();
@@ -1080,7 +1817,6 @@ mod tests {
         save(5, false);
         std::fs::write(images.join("interrupted.png.tmp"), b"partial").unwrap();
 
-        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let tab = store.tabs(Some(TabEdit::Add("A".into()))).unwrap()[0].id;
         for image in [&plain, &secret_image, &pinned, &pinned_secret] {
             store.upsert(image);
@@ -1090,19 +1826,23 @@ mod tests {
         }
         store.clear();
         assert_eq!(store.tabs(None).unwrap()[0].items.len(), 2);
-        assert_eq!(files(), expected(&[&pinned, &pinned_secret]));
+        assert!(files().is_empty());
+        let pin_dir = crate::media::pinned_dir(&images);
+        for file in expected(&pin_dir, &[&pinned, &pinned_secret]) {
+            assert!(file.is_file());
+        }
         store.close(Duration::from_secs(5));
 
-        let late = save(6, false);
         let no_key: KeyProvider = Box::new(|| Err("test: no key".into()));
         let (store, _) = Store::open(path, None, Some(images.clone()), no_key).unwrap();
+        let late = save(6, false);
         store.upsert(&late);
         store.clear();
         assert_eq!(store.tabs(None).unwrap()[0].locked, 1);
         assert_eq!(
             files(),
-            expected(&[&pinned, &pinned_secret, &late]),
-            "nothing is swept while a pinned image cannot be identified"
+            expected(&images, &[]),
+            "an unreadable pinned image does not prevent history cleanup"
         );
         store.close(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
@@ -1110,11 +1850,11 @@ mod tests {
 
     #[test]
     fn marking_and_unmarking_an_image_keeps_its_files_until_it_is_deleted() {
-        use crate::history::History;
         let k = crypto::generate_key();
         let dir = temp_dir("mark-image");
         let images = dir.join("images");
         let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let saved = crate::media::save_rgba(&images, 4, 4, vec![9; 64], &Cipher::new(&k)).unwrap();
         let image = Item {
             text: saved.hash.clone(),
@@ -1122,15 +1862,12 @@ mod tests {
             ..Default::default()
         };
         let full = crate::media::full_path(&images, &saved.hash);
-        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         store.upsert(&image);
-        let mut items = vec![image];
+        let history = shared_history(&store, vec![image]);
         for sensitive in [true, false, true] {
-            let mut h = History::with_store(store.clone(), items);
-            assert!(h.set_sensitive(0, sensitive));
+            assert_eq!(mark_first(&history, sensitive), Ok(true));
             store.tabs(None).unwrap();
             assert!(full.exists(), "sensitive={sensitive}");
-            items = h.items().to_vec();
         }
         store.close(Duration::from_secs(5));
 

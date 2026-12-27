@@ -1,11 +1,13 @@
 //! Historique du presse-papiers en mémoire : ajout, recherche, suppression.
 //! Chaque modification est répercutée en base via `storage::Store`.
 
+use crate::logging::LockExt;
 use crate::storage::Store;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Valeurs par défaut des limites (modifiables dans Réglages → Limites).
@@ -24,7 +26,7 @@ pub const MAX_TOTAL_BYTES: usize = 200_000_000;
 pub enum ItemKind {
     #[default]
     Text,
-    /// `text` = empreinte de l'image (fichier `images/<empreinte>.png`).
+    /// `text` = empreinte de l'image (fichiers : voir `media`).
     Image,
     /// `text` = chemins des fichiers copiés, un par ligne.
     Files,
@@ -82,13 +84,20 @@ pub struct TextStats {
 pub struct ItemCache {
     search: OnceCell<String>,
     stats: OnceCell<TextStats>,
+    /// In-memory identity, preserved by snapshots and image descriptions, renewed by
+    /// every other mutation.
+    identity: Arc<()>,
 }
 
-/// Une copie d'élément (envoi à la base, recopie…) repart d'un cache vide :
-/// inutile de dupliquer la clé de recherche, aussi longue que le texte.
+/// Une copie d'élément (envoi à la base, recopie…) garde son identité, mais
+/// repart de valeurs dérivées vides : inutile de dupliquer la clé de recherche, aussi
+/// longue que le texte.
 impl Clone for ItemCache {
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            identity: self.identity.clone(),
+            ..Self::default()
+        }
     }
 }
 
@@ -185,6 +194,7 @@ pub struct History {
     /// Separate ownership: history retention and password cleanup never visit these.
     pub tabs: Vec<crate::storage::Tab>,
     tabs_version: u64,
+    tabs_revision: u64,
     limits: Limits,
     /// Absent dans les tests unitaires : historique purement en mémoire.
     store: Option<Store>,
@@ -201,29 +211,62 @@ struct OnDisk {
 
 impl History {
     /// Historique adossé à une base (éléments déjà chargés, du plus récent au plus ancien).
+    #[cfg(test)]
     pub fn with_store(store: Store, items: Vec<Item>) -> Self {
-        let tabs = store.tabs(None).unwrap_or_else(|e| {
+        let (revision, tabs) = store.tabs_versioned(None).unwrap_or_else(|e| {
             log::error!("onglets indisponibles : {e}");
-            Vec::new()
+            (0, Vec::new())
         });
         Self {
             items,
             tabs,
             tabs_version: 0,
+            tabs_revision: revision,
             store: Some(store),
             version: 0,
             limits: Limits::default(),
         }
     }
 
-    pub fn edit_tab(&mut self, edit: crate::storage::TabEdit) -> Result<(), String> {
-        let store = self
-            .store
+    /// Adosse à la base un historique déjà en service : les copies captées pendant
+    /// l'ouverture passent devant les éléments chargés, comme de nouvelles copies.
+    pub fn attach_store(&mut self, store: Store, loaded: Vec<Item>) {
+        let captured = std::mem::replace(&mut self.items, loaded);
+        self.store = Some(store);
+        self.version += 1;
+        for item in captured.into_iter().rev() {
+            let copied_at = item.copied_at;
+            self.push_at(item, copied_at);
+        }
+    }
+
+    pub fn clear_text_may_remain(&self) -> bool {
+        self.store
             .as_ref()
+            .is_some_and(Store::clear_text_may_remain)
+    }
+
+    pub fn edit_tabs_shared(
+        history: &Arc<Mutex<Self>>,
+        edit: Option<crate::storage::TabEdit>,
+    ) -> Result<(), String> {
+        let store = history
+            .lock_safe()
+            .store
+            .clone()
             .ok_or_else(|| t!("tabs.unavailable").to_string())?;
-        self.tabs = store.tabs(Some(edit))?;
-        self.tabs_version += 1;
+        let (revision, tabs) = store.tabs_versioned(edit)?;
+        history.lock_safe().apply_tabs(revision, tabs);
         Ok(())
+    }
+
+    fn apply_tabs(&mut self, revision: u64, tabs: Vec<crate::storage::Tab>) {
+        // A startup refresh can complete after a newer UI edit.
+        if revision > self.tabs_revision {
+            self.tabs = tabs;
+            self.tabs_revision = revision;
+            self.tabs_version += 1;
+        }
     }
 
     pub fn tab_item(&self, tab: Option<i64>, index: usize) -> Option<&Item> {
@@ -363,6 +406,10 @@ impl History {
     /// Ajoute un élément (texte, image, fichiers) en tête ; un doublon (même nature,
     /// même contenu) est remonté au lieu d'être dupliqué.
     pub fn push_item(&mut self, new: Item) -> bool {
+        self.push_at(new, now_secs())
+    }
+
+    fn push_at(&mut self, new: Item, copied_at: u64) -> bool {
         if new.text.trim().is_empty() || new.text.len() > self.limits.max_text_bytes {
             return false;
         }
@@ -371,8 +418,9 @@ impl History {
             Some(0) if !new.sensitive || self.items[0].sensitive => return false,
             Some(pos) => {
                 let mut item = self.items.remove(pos);
-                item.copied_at = now_secs();
+                item.copied_at = copied_at;
                 item.sensitive |= new.sensitive;
+                item.cache = ItemCache::default();
                 if !new.meta.is_empty() && new.meta != item.meta {
                     item.meta = new.meta;
                     item.cache = ItemCache::default();
@@ -381,7 +429,7 @@ impl History {
             }
             None => {
                 let mut item = new;
-                item.copied_at = now_secs();
+                item.copied_at = copied_at;
                 self.items.insert(0, item);
                 self.evict();
             }
@@ -426,45 +474,114 @@ impl History {
 
     /// Marque (ou démarque) un élément comme mot de passe : il est alors chiffré
     /// en base, masqué à l'écran et exclu de la recherche.
-    pub fn set_sensitive(&mut self, index: usize, sensitive: bool) -> bool {
-        let Some(old) = self.items.get(index).cloned() else {
-            return false;
+    pub fn set_sensitive_shared(
+        history: &Arc<Mutex<Self>>,
+        old: &Item,
+        sensitive: bool,
+    ) -> Result<bool, String> {
+        Self::mark_shared(history, sensitive, |item| {
+            Arc::ptr_eq(&item.cache.identity, &old.cache.identity)
+        })
+        .map(|changed| changed > 0)
+    }
+
+    /// Marque (ou démarque) en une seule demande les éléments choisis ; renvoie le
+    /// nombre d'éléments modifiés.
+    fn mark_shared(
+        history: &Arc<Mutex<Self>>,
+        sensitive: bool,
+        select: impl Fn(&Item) -> bool,
+    ) -> Result<usize, String> {
+        let (pairs, pending) = {
+            let h = history.lock_safe();
+            let pairs: Vec<(Item, Item)> = h
+                .items
+                .iter()
+                .filter(|item| item.sensitive != sensitive && select(item))
+                .map(|old| {
+                    let mut new = old.clone();
+                    new.sensitive = sensitive;
+                    new.cache = ItemCache::default();
+                    (old.clone(), new)
+                })
+                .collect();
+            if pairs.is_empty() {
+                return Ok(0);
+            }
+            // Ordering with later deletes/copies is fixed before releasing the lock.
+            let pending = h
+                .store
+                .as_ref()
+                .map(|s| s.replace_pending(pairs.clone()))
+                .transpose()?;
+            (pairs, pending)
         };
-        if old.sensitive == sensitive {
-            return false;
+        let results = match pending {
+            Some(pending) => pending.recv().map_err(|e| e.to_string())?,
+            None => vec![Ok(()); pairs.len()],
+        };
+        let mut h = history.lock_safe();
+        let mut changed = 0;
+        let mut outcome = Ok(());
+        let mut described = false;
+        for ((old, new), result) in pairs.into_iter().zip(results) {
+            if result.is_err() {
+                outcome = result;
+                continue;
+            }
+            // Removed, recopied or changed while waiting: never resurrect it.
+            if let Some(item) = h
+                .items
+                .iter_mut()
+                .find(|item| Arc::ptr_eq(&item.cache.identity, &old.cache.identity))
+            {
+                // Une image décrite pendant l'attente a été réenregistrée sans la marque.
+                if item.meta != old.meta {
+                    described = true;
+                    continue;
+                }
+                *item = new;
+                changed += 1;
+            }
         }
-        self.items[index].sensitive = sensitive;
-        self.items[index].cache = ItemCache::default();
-        if let Some(store) = &self.store {
-            store.replace(&old, &self.items[index]);
+        if changed > 0 {
+            h.version += 1;
         }
-        self.version += 1;
-        true
+        drop(h);
+        outcome?;
+        if described {
+            changed += Self::mark_shared(history, sensitive, select)?;
+        }
+        Ok(changed)
     }
 
     /// Applique la détection aux éléments déjà enregistrés (ex. un mot de passe
     /// Dashlane copié avant cette version) : chiffrés et masqués si `keep`,
     /// supprimés sinon. Renvoie le nombre d'éléments concernés.
-    pub fn reclassify_probable_passwords(&mut self, keep: bool) -> usize {
-        let targets: Vec<usize> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| {
-                it.kind == ItemKind::Text
-                    && !it.sensitive
-                    && crate::pasteboard::looks_like_password(&it.text)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for &i in targets.iter().rev() {
-            if keep {
-                self.set_sensitive(i, true);
-            } else {
-                self.remove(i);
+    pub fn reclassify_shared(history: &Arc<Mutex<Self>>, keep: bool) -> Result<usize, String> {
+        let probable = |it: &Item| {
+            it.kind == ItemKind::Text
+                && !it.sensitive
+                && crate::pasteboard::looks_like_password(&it.text)
+        };
+        if keep {
+            let mut changed = Self::mark_shared(history, true, probable)?;
+            // Un élément recopié pendant l'attente de la clé a été réenregistré en clair.
+            loop {
+                match Self::mark_shared(history, true, probable)? {
+                    0 => return Ok(changed),
+                    n => changed += n,
+                }
             }
         }
-        targets.len()
+        let mut h = history.lock_safe();
+        let targets: Vec<usize> = (0..h.items.len())
+            .filter(|&i| probable(&h.items[i]))
+            .collect();
+        for &i in targets.iter().rev() {
+            h.remove(i);
+        }
+        Ok(targets.len())
     }
 
     pub fn sensitive_count(&self) -> usize {
@@ -525,15 +642,11 @@ impl History {
             .collect()
     }
 
-    /// Vrai si l'image (par empreinte) est encore dans l'historique ou un onglet épinglé.
+    /// Vrai si l'image (par empreinte) est encore dans l'historique, seul propriétaire
+    /// du dossier `images/` (les onglets épinglés ont leur propre copie).
     pub fn has_image(&self, hash: &str) -> bool {
         self.items
             .iter()
-            .chain(
-                self.tabs
-                    .iter()
-                    .flat_map(|t| t.items.iter().map(|p| &p.item)),
-            )
             .any(|it| it.kind == ItemKind::Image && it.text == hash)
     }
 
@@ -550,7 +663,7 @@ impl History {
             return false;
         }
         item.meta = meta;
-        item.cache = ItemCache::default();
+        item.cache = item.cache.clone();
         if let Some(store) = &self.store {
             store.upsert(item);
         }
@@ -679,6 +792,333 @@ pub fn legacy_json_path() -> PathBuf {
 mod tests {
     use super::*;
 
+    #[test]
+    fn older_tab_response_cannot_overwrite_a_newer_edit() {
+        let mut h = History::default();
+        h.apply_tabs(
+            2,
+            vec![crate::storage::Tab {
+                id: 1,
+                name: "new".into(),
+                items: vec![],
+                locked: 0,
+            }],
+        );
+        h.apply_tabs(1, vec![]);
+        assert_eq!(h.tabs[0].name, "new");
+        assert_eq!(h.tabs_version, 1);
+    }
+
+    #[test]
+    fn pending_mark_never_resurrects_or_overwrites_a_newer_copy() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for recopy in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "veltipa-stale-mark-{recopy}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let path = dir.join("h.db");
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (store, _) = Store::open(
+                path.clone(),
+                None,
+                None,
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok([7; 32])
+                }),
+            )
+            .unwrap();
+            let item = Item::text("same ordinary text", 1, false);
+            store.upsert(&item);
+            let h = Arc::new(Mutex::new(History::with_store(
+                store.clone(),
+                vec![item.clone()],
+            )));
+            let worker_h = h.clone();
+            let marker =
+                std::thread::spawn(move || History::set_sensitive_shared(&worker_h, &item, true));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            {
+                let mut h = h.lock_safe();
+                h.remove(0);
+                if recopy {
+                    h.push("same ordinary text".into());
+                }
+            }
+            release_tx.send(()).unwrap();
+            assert!(
+                !marker.join().unwrap().unwrap(),
+                "stale result must be ignored"
+            );
+            assert_eq!(h.lock_safe().len(), usize::from(recopy));
+            assert!(h.lock_safe().items().iter().all(|i| !i.sensitive));
+            store.close(Duration::from_secs(5));
+            let (store, loaded) = Store::open(path, None, None, Box::new(|| Ok([7; 32]))).unwrap();
+            assert_eq!(
+                loaded.len(),
+                usize::from(recopy),
+                "newer delete/copy wins on disk too"
+            );
+            assert!(loaded.iter().all(|i| !i.sensitive));
+            store.close(Duration::from_secs(5));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn password_recopied_while_detection_waits_for_the_key_is_still_marked() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("veltipa-detect-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("h.db");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            None,
+            Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok([7; 32])
+            }),
+        )
+        .unwrap();
+        let password = "Xk9#mL2$pQ8!vR";
+        let items = vec![
+            Item::text("ordinary text", 2, false),
+            Item::text(password, 1, false),
+        ];
+        for item in items.iter().rev() {
+            store.upsert(item);
+        }
+        let h = Arc::new(Mutex::new(History::with_store(store.clone(), items)));
+        let detector_h = h.clone();
+        let detector = std::thread::spawn(move || History::reclassify_shared(&detector_h, true));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let mut h = h.lock_safe();
+            let pasted = h.items()[1].clone();
+            assert!(h.push_item(pasted));
+        }
+        release_tx.send(()).unwrap();
+        assert_eq!(detector.join().unwrap(), Ok(1));
+        let expected = [
+            (password.to_string(), true),
+            ("ordinary text".to_string(), false),
+        ];
+        let state = |items: &[Item]| {
+            items
+                .iter()
+                .map(|i| (i.text.clone(), i.sensitive))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(state(h.lock_safe().items()), expected);
+        store.close(Duration::from_secs(5));
+        for file in [&path, &path.with_extension("db-wal")] {
+            let bytes = fs::read(file).unwrap_or_default();
+            assert!(!bytes
+                .windows(password.len())
+                .any(|w| w == password.as_bytes()));
+        }
+        let (store, saved) = Store::open(path, None, None, Box::new(|| Ok([7; 32]))).unwrap();
+        assert_eq!(state(&saved), expected);
+        store.close(Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn image_described_while_its_mark_waits_for_the_key_is_still_marked() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("veltipa-mark-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("h.db");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            None,
+            Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok([7; 32])
+            }),
+        )
+        .unwrap();
+        let image = Item {
+            text: "image-hash".into(),
+            kind: ItemKind::Image,
+            meta: "8 × 4".into(),
+            ..Default::default()
+        };
+        store.upsert(&image);
+        let h = Arc::new(Mutex::new(History::with_store(
+            store.clone(),
+            vec![image.clone()],
+        )));
+        let marker_h = h.clone();
+        let marker =
+            std::thread::spawn(move || History::set_sensitive_shared(&marker_h, &image, true));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(h
+            .lock_safe()
+            .set_image_meta("image-hash", "8 × 4 · 120".into()));
+        release_tx.send(()).unwrap();
+        assert_eq!(marker.join().unwrap(), Ok(true));
+        let expected = (true, "8 × 4 · 120".to_string());
+        let state = |i: &Item| (i.sensitive, i.meta.clone());
+        assert_eq!(state(&h.lock_safe().items()[0]), expected);
+        store.close(Duration::from_secs(5));
+        let (store, saved) = Store::open(path, None, None, Box::new(|| Ok([7; 32]))).unwrap();
+        assert_eq!(saved.iter().map(state).collect::<Vec<_>>(), [expected]);
+        store.close(Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_startup_key_wait_leaves_history_available() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir =
+            std::env::temp_dir().join(format!("veltipa-startup-key-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("h.db");
+        let images = dir.join("images");
+        let k = [7; 32];
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            Some(images.clone()),
+            Box::new(move || Ok(k)),
+        )
+        .unwrap();
+        let saved =
+            crate::media::save_rgba(&images, 4, 4, vec![7; 64], &crate::crypto::Cipher::new(&k))
+                .unwrap();
+        let item = Item {
+            text: saved.hash,
+            kind: ItemKind::Image,
+            sensitive: true,
+            ..Default::default()
+        };
+        store.upsert(&item);
+        let tab = store
+            .tabs(Some(crate::storage::TabEdit::Add("Pins".into())))
+            .unwrap()[0]
+            .id;
+        store
+            .tabs(Some(crate::storage::TabEdit::Pin(tab, item)))
+            .unwrap();
+        store.clear();
+        store.close(Duration::from_secs(5));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let loader = std::thread::spawn(move || {
+            let (store, items) = Store::open(
+                path,
+                None,
+                Some(images),
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(k)
+                }),
+            )
+            .unwrap();
+            let h = Arc::new(Mutex::new(History::default()));
+            h.lock_safe().attach_store(store.clone(), items);
+            ready_tx.send(h.clone()).unwrap();
+            History::edit_tabs_shared(&h, None).unwrap();
+            store
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let available = ready_rx.recv_timeout(Duration::from_secs(1));
+        if let Ok(h) = &available {
+            h.lock_safe().push("copy during startup key request".into());
+        }
+        release_tx.send(()).unwrap();
+        let store = loader.join().unwrap();
+        let h = available.expect("history startup must not wait for pinned secrets");
+        assert_eq!(
+            h.lock_safe().items()[0].text,
+            "copy during startup key request"
+        );
+        assert_eq!(h.lock_safe().tabs[0].items.len(), 1);
+        store.close(Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn copies_made_while_the_history_waits_for_the_key_are_merged() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("veltipa-startup-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("h.db");
+        let open = |keys| Store::open(path.clone(), None, None, keys).unwrap();
+        let (store, _) = open(Box::new(|| Ok([7; 32])));
+        store.upsert(&Item::text("oldest", 1, false));
+        store.upsert(&Item::text("stored password", 2, true));
+        store.upsert(&Item::text("recent", 3, false));
+        store.close(Duration::from_secs(5));
+
+        let history = Arc::new(Mutex::new(h()));
+        history.lock_safe().set_limits(
+            Limits {
+                max_items: 4,
+                ..Limits::default()
+            },
+            now_secs(),
+        );
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let watcher_history = history.clone();
+        let watcher = std::thread::spawn(move || {
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut h = watcher_history.lock_safe();
+            h.push("first copy".into());
+            h.push("stored password".into());
+            h.push_with("copied password".into(), true);
+            drop(h);
+            release_tx.send(()).unwrap();
+        });
+        let (store, loaded) = open(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok([7; 32])
+        }));
+        watcher.join().unwrap();
+        history.lock_safe().attach_store(store.clone(), loaded);
+        let expected = [
+            ("copied password", true),
+            ("stored password", true),
+            ("first copy", false),
+            ("recent", false),
+        ];
+        let seen = |items: &[Item]| {
+            items
+                .iter()
+                .map(|i| (i.text.clone(), i.sensitive))
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<_> = expected.map(|(t, s)| (t.to_string(), s)).into();
+        assert_eq!(seen(history.lock_safe().items()), expected);
+        store.close(Duration::from_secs(5));
+        let (store, saved) = open(Box::new(|| Ok([7; 32])));
+        assert_eq!(seen(&saved), expected);
+        store.close(Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     fn h() -> History {
         History::default()
     }
@@ -732,10 +1172,16 @@ mod tests {
 
         assert_eq!(h.sensitive_count(), 2);
         // Démarquer puis remarquer manuellement.
-        assert!(h.set_sensitive(0, false));
-        assert!(!h.items()[0].sensitive);
-        assert!(!h.set_sensitive(0, false), "déjà démarqué");
-        assert!(h.set_sensitive(0, true));
+        let history = Arc::new(Mutex::new(h));
+        let mark = |sensitive| {
+            let first = history.lock_safe().items()[0].clone();
+            History::set_sensitive_shared(&history, &first, sensitive)
+        };
+        assert_eq!(mark(false), Ok(true));
+        assert!(!history.lock_safe().items()[0].sensitive);
+        assert_eq!(mark(false), Ok(false), "déjà démarqué");
+        assert_eq!(mark(true), Ok(true));
+        let mut h = history.lock_safe();
         assert_eq!(h.remove_sensitive(), 2);
         assert_eq!(h.sensitive_count(), 0);
         assert_eq!(h.len(), 1);
@@ -746,11 +1192,13 @@ mod tests {
         let mut h = h();
         h.push("Xk9#mL2$pQ8!vR".into()); // copié depuis une extension, non marqué
         h.push("texte ordinaire".into());
-        let mut kept = h_clone(&h);
-        assert_eq!(kept.reclassify_probable_passwords(true), 1);
-        assert_eq!(kept.len(), 2);
-        assert!(kept.items()[1].sensitive);
-        assert_eq!(h.reclassify_probable_passwords(false), 1);
+        let kept = Arc::new(Mutex::new(h_clone(&h)));
+        assert_eq!(History::reclassify_shared(&kept, true), Ok(1));
+        assert_eq!(kept.lock_safe().len(), 2);
+        assert!(kept.lock_safe().items()[1].sensitive);
+        let removed = Arc::new(Mutex::new(h));
+        assert_eq!(History::reclassify_shared(&removed, false), Ok(1));
+        let h = removed.lock_safe();
         assert_eq!(h.len(), 1);
         assert_eq!(h.items()[0].text, "texte ordinaire");
     }

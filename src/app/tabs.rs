@@ -11,6 +11,7 @@ pub(super) enum Dialog {
     Text {
         id: Option<i64>,
         item: Item,
+        original: Item,
         /// Detection still presets the password checkbox.
         detect: bool,
     },
@@ -53,6 +54,8 @@ impl CopyApp {
     fn select_tab(&mut self, tab: Option<i64>) {
         if self.selected_tab != tab {
             self.selected_tab = tab;
+            // A missing history file must not cache a failure for its pinned copy.
+            self.thumbs.clear();
             self.selected = 0;
             self.scroll_to_selected = true;
             self.scroll_to_tab = true;
@@ -96,7 +99,7 @@ impl CopyApp {
     }
 
     pub(super) fn edit_tab(&mut self, edit: TabEdit) -> bool {
-        let result = self.history.lock_safe().edit_tab(edit);
+        let result = History::edit_tabs_shared(&self.history, Some(edit));
         match result {
             Ok(()) => {
                 self.prune_thumbs();
@@ -248,7 +251,12 @@ impl CopyApp {
         };
         drop(h);
         let detect = id.is_none() && self.settings.detect_passwords;
-        self.open_dialog(Dialog::Text { id, item, detect });
+        self.open_dialog(Dialog::Text {
+            id,
+            original: item.clone(),
+            item,
+            detect,
+        });
     }
 
     pub(super) fn tab_dialog_ui(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -256,6 +264,14 @@ impl CopyApp {
             return;
         };
         let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if close
+            && matches!(&dialog, Dialog::Text { item, original, .. }
+            if item.text != original.text || item.sensitive != original.sensitive)
+        {
+            close = false;
+            self.focus_dialog = true;
+            self.notify_error(t!("tabs.unsaved"));
+        }
         let focus = std::mem::take(&mut self.focus_dialog);
         let alignment = if i18n::is_rtl() {
             Align2::RIGHT_TOP
@@ -296,6 +312,8 @@ impl CopyApp {
                         if focus {
                             edit.request_focus();
                         }
+                        let enter =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         hstack(ui, |ui| {
                             if ui
                                 .add_enabled(
@@ -303,23 +321,28 @@ impl CopyApp {
                                     egui::Button::new(wt(t!("tabs.save"), 13.0, p.text)),
                                 )
                                 .clicked()
+                                || enter
                             {
-                                let edit = match id {
+                                let change = match id {
                                     Some(id) => TabEdit::Rename(*id, text.trim().into()),
                                     None => TabEdit::Add(text.trim().into()),
                                 };
-                                if self.edit_tab(edit) {
+                                if self.edit_tab(change) {
                                     if id.is_none() {
                                         let last =
                                             self.history.lock_safe().tabs.last().map(|t| t.id);
                                         self.select_tab(last);
                                     }
                                     close = true;
+                                } else {
+                                    edit.request_focus();
                                 }
                             }
                         });
                     }
-                    Dialog::Text { id, item, detect } => {
+                    Dialog::Text {
+                        id, item, detect, ..
+                    } => {
                         egui::ScrollArea::vertical()
                             .max_height((ctx.content_rect().height() - 190.0).clamp(60.0, 240.0))
                             .show(ui, |ui| {
@@ -357,6 +380,7 @@ impl CopyApp {
                                 None => TabEdit::Pin(self.selected_tab.unwrap(), saved),
                             };
                             close = self.edit_tab(edit);
+                            self.focus_dialog = !close;
                         }
                     }
                     Dialog::Pin { item, name } => {
@@ -388,15 +412,20 @@ impl CopyApp {
                         if focus {
                             edit.request_focus();
                         }
+                        let enter =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui
                             .add_enabled(
                                 !name.trim().is_empty(),
                                 egui::Button::new(wt(t!("tabs.add"), 13.0, p.text)),
                             )
                             .clicked()
-                            && self.edit_tab(TabEdit::Add(name.trim().into()))
+                            || enter
                         {
-                            name.clear();
+                            if self.edit_tab(TabEdit::Add(name.trim().into())) {
+                                name.clear();
+                            }
+                            edit.request_focus();
                         }
                     }
                     Dialog::Delete(id) => {
@@ -472,6 +501,8 @@ mod tests {
             last_expire: Instant::now(),
             login_status: login_item::Status::Unavailable,
             toast: None,
+            clear_text_warned: false,
+            startup_reclassify: None,
             cache: None,
             all_rows: None,
             tray: None,
@@ -487,6 +518,399 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn pending_keychain_does_not_lock_out_new_clipboard_items() {
+        for marking in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "veltipa-ui-key-wait-{marking}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (store, _) = crate::storage::Store::open(
+                dir.join("h.db"),
+                None,
+                None,
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok([7; 32])
+                }),
+            )
+            .unwrap();
+            let mut app = app();
+            let item = Item::text("ordinary", 1, false);
+            store.upsert(&item);
+            app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+            assert!(app.edit_tab(TabEdit::Add("Pins".into())));
+            let tab = app.history.lock_safe().tabs[0].id;
+            let h = app.history.clone();
+            let watcher = std::thread::spawn(move || {
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let available = if let Ok(mut h) = h.try_lock() {
+                    h.push("copy while keychain pending".into());
+                    true
+                } else {
+                    false
+                };
+                release_tx.send(()).unwrap();
+                available
+            });
+            if marking {
+                app.toggle_sensitive(0);
+            } else {
+                assert!(app.edit_tab(TabEdit::Pin(tab, Item::text("secret", 1, true))));
+            }
+            assert!(
+                watcher.join().unwrap(),
+                "watcher blocked while keychain pending"
+            );
+            assert_eq!(
+                app.history.lock_safe().items()[0].text,
+                "copy while keychain pending"
+            );
+            if marking {
+                assert!(app.history.lock_safe().items()[1].sensitive);
+            }
+            store.close(Duration::from_secs(5));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn startup_detection_does_not_wait_for_the_keychain() {
+        let dir = std::env::temp_dir().join(format!("veltipa-ui-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (store, _) = crate::storage::Store::open(
+            dir.join("h.db"),
+            None,
+            None,
+            Box::new(move || {
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok([7; 32])
+            }),
+        )
+        .unwrap();
+        let item = Item::text("Xk9#mL2$pQ8!vR", 1, false);
+        store.upsert(&item);
+        let mut app = app();
+        app.settings.save_passwords = true;
+        app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+        let ctx = egui::Context::default();
+        app.reclassify_in_background(&ctx);
+        app.housekeeping(&ctx);
+        assert!(app.toast.is_none(), "the key request is still open");
+        assert!(!app.history.lock_safe().items()[0].sensitive);
+        release_tx.send(()).unwrap();
+        let start = Instant::now();
+        while app.toast.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no result shown");
+            std::thread::sleep(Duration::from_millis(5));
+            app.housekeeping(&ctx);
+        }
+        assert!(!app.toast.as_ref().unwrap().error);
+        assert!(app.history.lock_safe().items()[0].sensitive);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mark_lost_while_waiting_for_the_key_is_reported() {
+        for recopied_as_secret in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "veltipa-ui-lost-mark-{recopied_as_secret}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (store, _) = crate::storage::Store::open(
+                dir.join("h.db"),
+                None,
+                None,
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok([7; 32])
+                }),
+            )
+            .unwrap();
+            let item = Item::text("ordinary", 1, false);
+            store.upsert(&item);
+            let mut app = app();
+            app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+            let h = app.history.clone();
+            let watcher = std::thread::spawn(move || {
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                h.lock_safe().remove(0);
+                h.lock_safe()
+                    .push_with("ordinary".into(), recopied_as_secret);
+                release_tx.send(()).unwrap();
+            });
+            app.toggle_sensitive(0);
+            watcher.join().unwrap();
+            assert_eq!(
+                app.history.lock_safe().items()[0].sensitive,
+                recopied_as_secret
+            );
+            let toast = app.toast.as_ref().expect("the outcome is always shown");
+            assert_eq!(toast.error, !recopied_as_secret);
+            store.close(Duration::from_secs(5));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn refused_history_mark_shows_error_instead_of_success() {
+        let dir =
+            std::env::temp_dir().join(format!("veltipa-ui-refused-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) = crate::storage::Store::open(
+            dir.join("h.db"),
+            None,
+            None,
+            Box::new(|| Err("test refusal".into())),
+        )
+        .unwrap();
+        let item = Item::text("ordinary text", 1, false);
+        store.upsert(&item);
+        let mut app = app();
+        app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+        app.toggle_sensitive(0);
+        assert!(!app.history.lock_safe().items()[0].sensitive);
+        // The reason is translated and does not claim that the item left the disk.
+        let toast = app.toast.as_ref().unwrap();
+        assert!(toast.error);
+        assert!(
+            toast.message.contains(t!("error.keychain")),
+            "{}",
+            toast.message
+        );
+        assert!(!toast.message.contains("mémoire"), "{}", toast.message);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_messages_stay_inside_the_window() {
+        // Default and minimum window widths (see `main`).
+        for width in [540.0, 380.0] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            theme::install(&ctx, i18n::Lang::En);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 360.0));
+            // A short message first: its size must not constrain the next one.
+            for message in ["Copied".to_string(), "a long explanation ".repeat(10)] {
+                app.notify_error(message.clone());
+                let mut text_rect = None;
+                for _ in 0..4 {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| app.show_toast(ui.ctx(), &theme::palette_ctx(ui.ctx())),
+                    );
+                    output.textures_delta.clear();
+                    text_rect = output.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == message => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    });
+                }
+                let rect = text_rect.expect("the message is painted");
+                assert!(screen.contains_rect(rect), "{width}: {rect:?}");
+                assert!(rect.width() > 30.0, "{width}: {rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn enter_submits_tab_names_and_invalid_names_keep_focus() {
+        let dir = std::env::temp_dir().join(format!("veltipa-name-enter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) =
+            crate::storage::Store::open(dir.join("h.db"), None, None, Box::new(|| Ok([7; 32])))
+                .unwrap();
+        let mut app = app();
+        app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![])));
+        let ctx = egui::Context::default();
+        theme::install(&ctx, i18n::Lang::En);
+        let frame = |app: &mut CopyApp, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.tab_dialog_ui(ui.ctx(), &theme::palette_ctx(ui.ctx())),
+            );
+            output.textures_delta.clear();
+        };
+        app.open_dialog(Dialog::Name {
+            id: None,
+            text: String::new(),
+        });
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.tab_dialog.is_some());
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        assert!(app.toast.is_some());
+        frame(&mut app, vec![egui::Event::Text("Emails".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.tab_dialog.is_none());
+        let tab = app.history.lock_safe().tabs[0].id;
+        app.open_dialog(Dialog::Name {
+            id: Some(tab),
+            text: "Renamed".into(),
+        });
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.tab_dialog.is_none());
+        assert_eq!(app.history.lock_safe().tabs[0].name, "Renamed");
+        app.open_text_dialog(None);
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![egui::Event::Text("line".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(
+            matches!(&app.tab_dialog, Some(Dialog::Text { item, .. }) if item.text.contains('\n'))
+        );
+        app.open_dialog(Dialog::Pin {
+            item: Item::text("copy", 1, false),
+            name: String::new(),
+        });
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        frame(&mut app, vec![egui::Event::Text("Pin destination".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.history.lock_safe().tabs.len(), 2);
+        assert_eq!(app.history.lock_safe().tabs[1].name, "Pin destination");
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn escape_keeps_unsaved_editor_text() {
+        let mut app = app();
+        app.select_tab(Some(1));
+        let ctx = egui::Context::default();
+        theme::install(&ctx, i18n::Lang::En);
+        let frame = |app: &mut CopyApp, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.tab_dialog_ui(ui.ctx(), &theme::palette_ctx(ui.ctx())),
+            );
+            output.textures_delta.clear();
+        };
+        for existing in [None, Some(0)] {
+            app.open_text_dialog(existing);
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+            frame(
+                &mut app,
+                vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            );
+            assert!(app.tab_dialog.is_none(), "unchanged editor closes");
+            app.open_text_dialog(existing);
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+            frame(&mut app, vec![egui::Event::Text("unsaved draft".into())]);
+            frame(
+                &mut app,
+                vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            );
+            assert!(
+                matches!(&app.tab_dialog, Some(Dialog::Text { item, .. }) if item.text.contains("unsaved draft"))
+            );
+            assert!(app.toast.is_some(), "explain how to save or discard");
+            frame(&mut app, vec![egui::Event::Text(" continued".into())]);
+            assert!(
+                matches!(&app.tab_dialog, Some(Dialog::Text { item, .. }) if item.text.contains("unsaved draft continued")),
+                "typing goes on after a refused Escape"
+            );
+        }
+    }
+
+    #[test]
+    fn command_backspace_preserves_pins_while_searching() {
+        for (tab, query, deletes) in [
+            (Some(1), "searchable", false),
+            (Some(1), "", true),
+            (None, "searchable", true),
+        ] {
+            let mut app = app();
+            app.selected_tab = tab;
+            app.query = query.into();
+            let rows = app.rows();
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                        key(egui::Key::Backspace, egui::Modifiers::COMMAND),
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    assert_eq!(app.handle_keys(ui.ctx(), &rows).delete.is_some(), deletes);
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn held_command_backspace_never_deletes_a_pin() {
+        let mut app = app();
+        app.selected_tab = Some(1);
+        let ctx = egui::Context::default();
+        let press = |app: &mut CopyApp, pressed: bool| {
+            let rows = app.rows();
+            let mut deletes = false;
+            let mut event = key(egui::Key::Backspace, egui::Modifiers::COMMAND);
+            if let egui::Event::Key { pressed: p, .. } = &mut event {
+                *p = pressed;
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                        event,
+                    ],
+                    ..Default::default()
+                },
+                |ui| deletes |= app.handle_keys(ui.ctx(), &rows).delete.is_some(),
+            );
+            output.textures_delta.clear();
+            deletes
+        };
+        assert!(!press(&mut app, true), "the search is being edited");
+        app.query.clear();
+        assert!(
+            !press(&mut app, true),
+            "key repeat after the search is empty"
+        );
+        assert!(!press(&mut app, false));
+        assert!(press(&mut app, true), "a fresh press deletes");
+        assert!(!press(&mut app, true), "only one pin per press");
     }
 
     #[test]
@@ -590,6 +1014,7 @@ mod tests {
                     app.tab_dialog = Some(Dialog::Text {
                         id: None,
                         item: Item::default(),
+                        original: Item::default(),
                         detect: false,
                     })
                 }
@@ -749,6 +1174,7 @@ mod tests {
         let text = |id| Dialog::Text {
             id,
             item: Item::text("typed", 1, false),
+            original: Item::text("typed", 1, false),
             detect: false,
         };
         let name = |id| Dialog::Name {
@@ -824,6 +1250,7 @@ mod tests {
                     Dialog::Text {
                         id: None,
                         item: Item::text("typed", 1, false),
+                        original: Item::text("typed", 1, false),
                         detect: false,
                     }
                 } else {

@@ -477,6 +477,7 @@ pub(super) fn image_hashes(history: &History) -> HashSet<&str> {
 pub(super) fn load_thumbnail(
     ctx: &egui::Context,
     hash: &str,
+    pinned: bool,
 ) -> Option<Option<egui::TextureHandle>> {
     let Some(cipher) = keychain::cipher_if_ready() else {
         if keychain::key_error().is_some() {
@@ -495,7 +496,12 @@ pub(super) fn load_thumbnail(
         return None;
     };
     Some(
-        match media::load_rgba(&media::images_dir(), hash, Variant::Thumb, &cipher) {
+        match media::load_rgba(
+            &media::item_images_dir(pinned),
+            hash,
+            Variant::Thumb,
+            &cipher,
+        ) {
             Ok((w, h, rgba)) => {
                 let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
                 Some(ctx.load_texture(format!("thumb-{hash}"), img, egui::TextureOptions::LINEAR))
