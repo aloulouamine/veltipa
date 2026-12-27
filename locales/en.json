@@ -43,6 +43,7 @@
   "toast.shown_plain": "Shown in plain text",
   "toast.clear_text_remains": "Old unencrypted text may remain in the database files.",
   "toast.item_changed": "The item changed in the meantime. Try again.",
+  "toast.mark_failed": "Not marked as password, item left unchanged: {error}",
   "toast.probable_encrypted": "{n} probable password(s) encrypted and hidden",
   "toast.probable_removed": "{n} probable password(s) removed",
   "toast.login_needs_approval": "Approve in System Settings → General → Login Items",

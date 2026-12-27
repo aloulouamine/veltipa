@@ -43,6 +43,7 @@
   "toast.shown_plain": "Affiché en clair",
   "toast.clear_text_remains": "Un ancien texte en clair peut rester dans les fichiers de la base.",
   "toast.item_changed": "L'élément a changé entre-temps. Réessayez.",
+  "toast.mark_failed": "Non marqué comme mot de passe, élément inchangé : {error}",
   "toast.probable_encrypted": "{n} mot(s) de passe probable(s) chiffré(s) et masqué(s)",
   "toast.probable_removed": "{n} mot(s) de passe probable(s) supprimé(s)",
   "toast.login_needs_approval": "À valider dans Réglages → Général → Ouverture",

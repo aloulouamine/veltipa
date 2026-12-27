@@ -916,15 +916,16 @@ impl Db {
         if result.is_err() && item.sensitive && self.has_clear_row(item).await.unwrap_or(true) {
             self.report_clear_row_kept();
         }
+        if item.sensitive {
+            return result.map_err(|e| format!("mot de passe gardé en mémoire seulement : {e}"));
+        }
         result
     }
 
     async fn upsert_replacing(&mut self, item: &Item, old: Option<&Item>) -> Result<(), String> {
         // Préparer la ligne : chiffrée pour un mot de passe, en clair sinon.
         let (stored, fingerprint) = if item.sensitive {
-            let c = self
-                .cipher()
-                .map_err(|e| format!("mot de passe gardé en mémoire seulement : {e}"))?;
+            let c = self.cipher()?;
             (c.encrypt(&item.text)?, Some(c.fingerprint(&item.text)))
         } else {
             (item.text.clone(), None)

@@ -43,6 +43,7 @@
   "toast.shown_plain": "일반 텍스트로 표시됨",
   "toast.clear_text_remains": "암호화되지 않은 이전 텍스트가 데이터베이스 파일에 남아 있을 수 있습니다.",
   "toast.item_changed": "그사이 항목이 변경되었습니다. 다시 시도하세요.",
+  "toast.mark_failed": "암호로 표시되지 않았으며 항목은 그대로입니다: {error}",
   "toast.probable_encrypted": "암호로 추정되는 {n}개 항목을 암호화하고 숨겼습니다",
   "toast.probable_removed": "암호로 추정되는 {n}개 항목을 삭제했습니다",
   "toast.login_needs_approval": "시스템 설정 → 일반 → 로그인 항목에서 승인하세요",

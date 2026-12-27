@@ -43,6 +43,7 @@
   "toast.shown_plain": "Exibido sem ocultar",
   "toast.clear_text_remains": "Texto antigo sem criptografia pode permanecer nos arquivos do banco de dados.",
   "toast.item_changed": "O item mudou nesse meio-tempo. Tente novamente.",
+  "toast.mark_failed": "Não foi marcado como senha; o item não mudou: {error}",
   "toast.probable_encrypted": "{n} provável(is) senha(s) criptografada(s) e oculta(s)",
   "toast.probable_removed": "{n} provável(is) senha(s) removida(s)",
   "toast.login_needs_approval": "Aprove em Ajustes do Sistema → Geral → Itens de Início",

@@ -43,6 +43,7 @@
   "toast.shown_plain": "Im Klartext angezeigt",
   "toast.clear_text_remains": "Alter Klartext kann noch in den Datenbankdateien stehen.",
   "toast.item_changed": "Das Element hat sich inzwischen geändert. Versuchen Sie es erneut.",
+  "toast.mark_failed": "Nicht als Passwort markiert, Element unverändert: {error}",
   "toast.probable_encrypted": "{n} vermutliche(s) Passwort/Passwörter verschlüsselt und verborgen",
   "toast.probable_removed": "{n} vermutliche(s) Passwort/Passwörter entfernt",
   "toast.login_needs_approval": "In Systemeinstellungen → Allgemein → Anmeldeobjekte bestätigen",

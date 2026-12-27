@@ -682,9 +682,52 @@ mod tests {
         app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
         app.toggle_sensitive(0);
         assert!(!app.history.lock_safe().items()[0].sensitive);
-        assert!(app.toast.as_ref().unwrap().message.contains("test refusal"));
+        // The reason is translated and does not claim that the item left the disk.
+        let toast = app.toast.as_ref().unwrap();
+        assert!(toast.error);
+        assert!(
+            toast.message.contains(t!("error.keychain")),
+            "{}",
+            toast.message
+        );
+        assert!(!toast.message.contains("mémoire"), "{}", toast.message);
         store.close(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_messages_stay_inside_the_window() {
+        // Default and minimum window widths (see `main`).
+        for width in [540.0, 380.0] {
+            let mut app = app();
+            let ctx = egui::Context::default();
+            theme::install(&ctx, i18n::Lang::En);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 360.0));
+            // A short message first: its size must not constrain the next one.
+            for message in ["Copied".to_string(), "a long explanation ".repeat(10)] {
+                app.notify_error(message.clone());
+                let mut text_rect = None;
+                for _ in 0..4 {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| app.show_toast(ui.ctx(), &theme::palette_ctx(ui.ctx())),
+                    );
+                    output.textures_delta.clear();
+                    text_rect = output.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == message => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    });
+                }
+                let rect = text_rect.expect("the message is painted");
+                assert!(screen.contains_rect(rect), "{width}: {rect:?}");
+                assert!(rect.width() > 30.0, "{width}: {rect:?}");
+            }
+        }
     }
 
     #[test]

@@ -43,6 +43,7 @@
   "toast.shown_plain": "以明文顯示",
   "toast.clear_text_remains": "資料庫檔案中可能仍有未加密的舊文字。",
   "toast.item_changed": "該項目在此期間已變更。請再試一次。",
+  "toast.mark_failed": "未標記為密碼，項目保持不變：{error}",
   "toast.probable_encrypted": "{n} 個疑似密碼已加密並隱藏",
   "toast.probable_removed": "已刪除 {n} 個疑似密碼",
   "toast.login_needs_approval": "請在「系統設定」→「一般」→「登入項目」中核准",

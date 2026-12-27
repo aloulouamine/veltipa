@@ -43,6 +43,7 @@
   "toast.shown_plain": "معروضة كنص عادي",
   "toast.clear_text_remains": "قد يبقى نص قديم غير مشفّر في ملفات قاعدة البيانات.",
   "toast.item_changed": "تغيّر العنصر في هذه الأثناء. حاول مرة أخرى.",
+  "toast.mark_failed": "لم يتم التعليم ككلمة سر، وبقي العنصر كما هو: {error}",
   "toast.probable_encrypted": "تم تشفير وإخفاء {n} من كلمات السر المحتملة",
   "toast.probable_removed": "تم حذف {n} من كلمات السر المحتملة",
   "toast.login_needs_approval": "وافق عليه في إعدادات النظام ← عام ← عناصر تسجيل الدخول",

@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use widgets::{empty_state, ghost_button, hstack, hwrap, kbd, toggle, trailing, wt};
+use widgets::{
+    column, empty_state, ghost_button, hstack, hwrap, kbd, paragraph, toggle, trailing, wt,
+};
 
 const SETTINGS_POPUP: &str = "settings_popup";
 /// Hauteur réservée en haut pour les boutons de fenêtre macOS (barre de titre transparente).
@@ -340,7 +342,11 @@ impl CopyApp {
                     !item.sensitive
                 }
                 Err(error) => {
-                    self.notify_error(t!("tabs.save_failed", error = error));
+                    if item.sensitive {
+                        self.notify_error(t!("tabs.save_failed", error = error));
+                    } else {
+                        self.notify_mark_failed(error);
+                    }
                     return;
                 }
             };
@@ -349,6 +355,17 @@ impl CopyApp {
         } else {
             self.notify(t!("toast.shown_plain"));
         }
+    }
+
+    /// Marque refusée : l'élément reste tel quel. Le détail d'un refus du trousseau
+    /// est dans le journal et les réglages.
+    fn notify_mark_failed(&mut self, error: String) {
+        let error = if crate::storage::encryption_error().is_some() {
+            t!("error.keychain").to_string()
+        } else {
+            error
+        };
+        self.notify_error(t!("toast.mark_failed", error = error));
     }
 
     /// Applique la détection aux éléments déjà enregistrés.
@@ -375,7 +392,7 @@ impl CopyApp {
         let n = match result {
             Ok(n) => n,
             Err(error) => {
-                self.notify_error(t!("tabs.save_failed", error = error));
+                self.notify_mark_failed(error);
                 return;
             }
         };
@@ -867,18 +884,25 @@ impl CopyApp {
             .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -86.0))
             .interactable(false)
             .show(ctx, |ui| {
+                // Marges du cadre (28) et de la fenêtre (28) déduites.
+                let width = ctx.content_rect().width() - 56.0;
                 Frame::NONE
                     .fill(p.text.gamma_multiply(alpha))
                     .corner_radius(18.0)
-                    .inner_margin(Margin::symmetric(14, 7))
+                    .inner_margin(Margin::symmetric(14, 11))
                     .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        // Hauteur d'une ligne de texte : la pastille reste en face.
+                        ui.spacing_mut().interact_size.y = 16.0;
                         hstack(ui, |ui| {
                             ui.label(
                                 RichText::new("●")
                                     .size(10.0)
                                     .color(dot.gamma_multiply(alpha)),
                             );
-                            ui.label(wt(&toast.message, 13.0, p.bg.gamma_multiply(alpha)));
+                            ui.with_layout(column(), |ui| {
+                                paragraph(ui, &toast.message, 13.0, p.bg.gamma_multiply(alpha));
+                            });
                         });
                     });
             });

@@ -43,6 +43,7 @@
   "toast.shown_plain": "Se muestra sin ocultar",
   "toast.clear_text_remains": "Puede quedar texto antiguo sin cifrar en los archivos de la base de datos.",
   "toast.item_changed": "El elemento ha cambiado mientras tanto. Inténtelo de nuevo.",
+  "toast.mark_failed": "No se ha marcado como contraseña; el elemento no ha cambiado: {error}",
   "toast.probable_encrypted": "{n} posible(s) contraseña(s) cifrada(s) y oculta(s)",
   "toast.probable_removed": "{n} posible(s) contraseña(s) eliminada(s)",
   "toast.login_needs_approval": "Apruébalo en Ajustes del Sistema → General → Ítems de inicio",
