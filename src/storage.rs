@@ -1092,6 +1092,63 @@ mod tests {
     }
 
     #[test]
+    fn startup_sweep_keeps_a_referenced_plain_image_until_encryption() {
+        let dir = temp_dir("referenced-legacy-image");
+        let path = dir.join("h.db");
+        let images = dir.join("images");
+        let legacy = images.join("legacy.png");
+        let json = dir.join("history.json");
+        std::fs::create_dir_all(&images).unwrap();
+        image::RgbaImage::from_raw(4, 2, vec![17; 32])
+            .unwrap()
+            .save(&legacy)
+            .unwrap();
+        std::fs::write(
+            &json,
+            serde_json::json!({
+                "version": 1,
+                "items": [{
+                    "text": "legacy",
+                    "copied_at": 1,
+                    "sensitive": false,
+                    "kind": "image",
+                    "meta": "4 × 2"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let key = [6; 32];
+        let (store, items) =
+            Store::open(path, Some(json), Some(images.clone()), keys(key)).unwrap();
+        store.tabs(None).unwrap(); // barrier: the startup sweep has completed
+        assert_eq!(items.len(), 1);
+        assert!(
+            legacy.is_file(),
+            "the sweep must keep a referenced clear image"
+        );
+
+        let cipher = Cipher::new(&key);
+        assert_eq!(crate::media::migrate_plain(&images, &cipher), 1);
+        assert!(
+            !legacy.exists(),
+            "the clear image is removed after encryption"
+        );
+        let (width, height, _) =
+            crate::media::load_rgba(&images, "legacy", crate::media::Variant::Full, &cipher)
+                .unwrap();
+        assert_eq!(
+            (width, height),
+            (4, 2),
+            "the encrypted image remains readable"
+        );
+
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn startup_recovers_deferred_image_cleanup_only_with_readable_references() {
         let dir = temp_dir("deferred-cleanup");
         let path = dir.join("h.db");
