@@ -530,7 +530,7 @@ impl Db {
     async fn edit_tab(&mut self, edit: TabEdit) -> Result<(), String> {
         match edit {
             TabEdit::Add(name) | TabEdit::Rename(_, name) if name.trim().is_empty() => {
-                Err("empty tab name".into())
+                Err(t!("tabs.empty_name").into())
             }
             TabEdit::Add(name) => {
                 self.conn

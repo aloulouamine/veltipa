@@ -14,6 +14,7 @@
   "tabs.duplicate": "Questo contenuto è già presente nella scheda.",
   "tabs.unavailable": "Database non disponibile",
   "tabs.save_failed": "Non salvato: {error}",
+  "tabs.empty_name": "Inserisci un nome per la scheda.",
   "tabs.unsaved": "Modifiche non salvate. Scegli Salva per conservarle o Annulla per scartarle.",
   "tabs.locked": "Elementi bloccati che non è possibile decifrare: {n}",
   "tabs.mark_text_only": "Qui solo un testo può essere una password",

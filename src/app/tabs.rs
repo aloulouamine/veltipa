@@ -309,6 +309,8 @@ impl CopyApp {
                         if focus {
                             edit.request_focus();
                         }
+                        let enter =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         hstack(ui, |ui| {
                             if ui
                                 .add_enabled(
@@ -316,18 +318,21 @@ impl CopyApp {
                                     egui::Button::new(wt(t!("tabs.save"), 13.0, p.text)),
                                 )
                                 .clicked()
+                                || enter
                             {
-                                let edit = match id {
+                                let change = match id {
                                     Some(id) => TabEdit::Rename(*id, text.trim().into()),
                                     None => TabEdit::Add(text.trim().into()),
                                 };
-                                if self.edit_tab(edit) {
+                                if self.edit_tab(change) {
                                     if id.is_none() {
                                         let last =
                                             self.history.lock_safe().tabs.last().map(|t| t.id);
                                         self.select_tab(last);
                                     }
                                     close = true;
+                                } else {
+                                    edit.request_focus();
                                 }
                             }
                         });
@@ -502,6 +507,65 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn enter_submits_tab_names_and_invalid_names_keep_focus() {
+        let dir = std::env::temp_dir().join(format!("veltipa-name-enter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) =
+            crate::storage::Store::open(dir.join("h.db"), None, None, Box::new(|| Ok([7; 32])))
+                .unwrap();
+        let mut app = app();
+        app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![])));
+        let ctx = egui::Context::default();
+        theme::install(&ctx, i18n::Lang::En);
+        let frame = |app: &mut CopyApp, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.tab_dialog_ui(ui.ctx(), &theme::palette_ctx(ui.ctx())),
+            );
+            output.textures_delta.clear();
+        };
+        app.open_dialog(Dialog::Name {
+            id: None,
+            text: String::new(),
+        });
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.tab_dialog.is_some());
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        assert!(app.toast.is_some());
+        frame(&mut app, vec![egui::Event::Text("Emails".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.tab_dialog.is_none());
+        let tab = app.history.lock_safe().tabs[0].id;
+        app.open_dialog(Dialog::Name {
+            id: Some(tab),
+            text: "Renamed".into(),
+        });
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.tab_dialog.is_none());
+        assert_eq!(app.history.lock_safe().tabs[0].name, "Renamed");
+        app.open_text_dialog(None);
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![egui::Event::Text("line".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(
+            matches!(&app.tab_dialog, Some(Dialog::Text { item, .. }) if item.text.contains('\n'))
+        );
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

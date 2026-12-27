@@ -91,6 +91,7 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 ### Onglets épinglés
 
 Dans l'éditeur de texte, **Échap** ferme immédiatement un texte inchangé. Si vous avez modifié le texte ou sa protection, l'éditeur reste ouvert : **Enregistrer** conserve les changements et **Annuler** les abandonne.
+**Entrée** valide le nom lors de la création ou du renommage d'un onglet ; un nom vide garde le focus avec un message. Dans le texte multiligne, **Entrée** insère toujours un retour à la ligne.
 
 L'onglet **Historique** reçoit toujours les nouvelles copies et garde ses limites habituelles. Épingler copie un élément dans un onglet sans le retirer de l'historique ; un même contenu n'apparaît qu'une fois par onglet, mais peut appartenir à plusieurs onglets. Les onglets et leurs éléments gardent leur ordre d'insertion.
 
