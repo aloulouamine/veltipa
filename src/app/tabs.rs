@@ -269,6 +269,7 @@ impl CopyApp {
             if item.text != original.text || item.sensitive != original.sensitive)
         {
             close = false;
+            self.focus_dialog = true;
             self.notify_error(t!("tabs.unsaved"));
         }
         let focus = std::mem::take(&mut self.focus_dialog);
@@ -379,6 +380,7 @@ impl CopyApp {
                                 None => TabEdit::Pin(self.selected_tab.unwrap(), saved),
                             };
                             close = self.edit_tab(edit);
+                            self.focus_dialog = !close;
                         }
                     }
                     Dialog::Pin { item, name } => {
@@ -711,6 +713,11 @@ mod tests {
                 matches!(&app.tab_dialog, Some(Dialog::Text { item, .. }) if item.text.contains("unsaved draft"))
             );
             assert!(app.toast.is_some(), "explain how to save or discard");
+            frame(&mut app, vec![egui::Event::Text(" continued".into())]);
+            assert!(
+                matches!(&app.tab_dialog, Some(Dialog::Text { item, .. }) if item.text.contains("unsaved draft continued")),
+                "typing goes on after a refused Escape"
+            );
         }
     }
 

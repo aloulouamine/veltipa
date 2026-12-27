@@ -472,34 +472,6 @@ impl History {
 
     /// Marque (ou démarque) un élément comme mot de passe : il est alors chiffré
     /// en base, masqué à l'écran et exclu de la recherche.
-    #[cfg(test)]
-    pub fn set_sensitive(&mut self, index: usize, sensitive: bool) -> bool {
-        self.try_set_sensitive(index, sensitive)
-            .unwrap_or_else(|e| {
-                log::error!("marquage non enregistré : {e}");
-                false
-            })
-    }
-
-    #[cfg(test)]
-    pub fn try_set_sensitive(&mut self, index: usize, sensitive: bool) -> Result<bool, String> {
-        let Some(old) = self.items.get(index).cloned() else {
-            return Ok(false);
-        };
-        if old.sensitive == sensitive {
-            return Ok(false);
-        }
-        let mut new = old.clone();
-        new.sensitive = sensitive;
-        new.cache = ItemCache::default();
-        if let Some(store) = &self.store {
-            store.replace(&old, &new)?;
-        }
-        self.items[index] = new;
-        self.version += 1;
-        Ok(true)
-    }
-
     pub fn set_sensitive_shared(
         history: &Arc<Mutex<Self>>,
         old: &Item,
@@ -573,29 +545,6 @@ impl History {
     /// Applique la détection aux éléments déjà enregistrés (ex. un mot de passe
     /// Dashlane copié avant cette version) : chiffrés et masqués si `keep`,
     /// supprimés sinon. Renvoie le nombre d'éléments concernés.
-    #[cfg(test)]
-    pub fn reclassify_probable_passwords(&mut self, keep: bool) -> usize {
-        let targets: Vec<usize> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| {
-                it.kind == ItemKind::Text
-                    && !it.sensitive
-                    && crate::pasteboard::looks_like_password(&it.text)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for &i in targets.iter().rev() {
-            if keep {
-                self.set_sensitive(i, true);
-            } else {
-                self.remove(i);
-            }
-        }
-        targets.len()
-    }
-
     pub fn reclassify_shared(history: &Arc<Mutex<Self>>, keep: bool) -> Result<usize, String> {
         let probable = |it: &Item| {
             it.kind == ItemKind::Text
@@ -1090,10 +1039,16 @@ mod tests {
 
         assert_eq!(h.sensitive_count(), 2);
         // Démarquer puis remarquer manuellement.
-        assert!(h.set_sensitive(0, false));
-        assert!(!h.items()[0].sensitive);
-        assert!(!h.set_sensitive(0, false), "déjà démarqué");
-        assert!(h.set_sensitive(0, true));
+        let history = Arc::new(Mutex::new(h));
+        let mark = |sensitive| {
+            let first = history.lock_safe().items()[0].clone();
+            History::set_sensitive_shared(&history, &first, sensitive)
+        };
+        assert_eq!(mark(false), Ok(true));
+        assert!(!history.lock_safe().items()[0].sensitive);
+        assert_eq!(mark(false), Ok(false), "déjà démarqué");
+        assert_eq!(mark(true), Ok(true));
+        let mut h = history.lock_safe();
         assert_eq!(h.remove_sensitive(), 2);
         assert_eq!(h.sensitive_count(), 0);
         assert_eq!(h.len(), 1);
@@ -1104,11 +1059,13 @@ mod tests {
         let mut h = h();
         h.push("Xk9#mL2$pQ8!vR".into()); // copié depuis une extension, non marqué
         h.push("texte ordinaire".into());
-        let mut kept = h_clone(&h);
-        assert_eq!(kept.reclassify_probable_passwords(true), 1);
-        assert_eq!(kept.len(), 2);
-        assert!(kept.items()[1].sensitive);
-        assert_eq!(h.reclassify_probable_passwords(false), 1);
+        let kept = Arc::new(Mutex::new(h_clone(&h)));
+        assert_eq!(History::reclassify_shared(&kept, true), Ok(1));
+        assert_eq!(kept.lock_safe().len(), 2);
+        assert!(kept.lock_safe().items()[1].sensitive);
+        let removed = Arc::new(Mutex::new(h));
+        assert_eq!(History::reclassify_shared(&removed, false), Ok(1));
+        let h = removed.lock_safe();
         assert_eq!(h.len(), 1);
         assert_eq!(h.items()[0].text, "texte ordinaire");
     }

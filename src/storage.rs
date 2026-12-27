@@ -18,13 +18,15 @@ use crate::history::{Item, ItemKind};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 /// Plafond de lecture au démarrage ; les limites choisies sont appliquées ensuite.
 const LOAD_LIMIT: usize = 100_000;
+/// Délai généreux : le trousseau peut demander une autorisation à l'utilisateur.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Fournit la clé de chiffrement (appelé au plus une fois, au premier besoin).
 pub type KeyProvider = Box<dyn FnMut() -> Result<Key, String> + Send>;
@@ -117,21 +119,33 @@ impl Store {
         images_dir: Option<PathBuf>,
         keys: KeyProvider,
     ) -> Result<(Store, Vec<Item>), String> {
+        Self::open_within(OPEN_TIMEOUT, db_path, legacy_json, images_dir, keys)
+    }
+
+    fn open_within(
+        timeout: Duration,
+        db_path: PathBuf,
+        legacy_json: Option<PathBuf>,
+        images_dir: Option<PathBuf>,
+        keys: KeyProvider,
+    ) -> Result<(Store, Vec<Item>), String> {
         if let Some(dir) = db_path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let (tx, rx) = mpsc::channel::<Cmd>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<Item>, String>>();
+        // Sans tampon : l'envoi échoue si l'ouverture a été abandonnée entre-temps.
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Vec<Item>, String>>(0);
         let clear_text_may_remain = Arc::new(AtomicBool::new(false));
         let flag = clear_text_may_remain.clone();
         thread::Builder::new()
             .name("storage".into())
             .spawn(move || worker(db_path, legacy_json, images_dir, keys, flag, rx, ready_tx))
             .map_err(|e| e.to_string())?;
-        // Délai généreux : le trousseau peut demander une autorisation à l'utilisateur.
         let items = ready_rx
-            .recv_timeout(Duration::from_secs(120))
+            .recv_timeout(timeout)
             .map_err(|_| "la base ne répond pas".to_string())??;
+        // Le canal se ferme une fois le dossier des images nettoyé.
+        let _ = ready_rx.recv();
         let store = Store {
             tx,
             clear_text_may_remain,
@@ -144,22 +158,13 @@ impl Store {
         self.send(Cmd::Upsert(item.clone()));
     }
 
-    /// Same content, stored differently (marked or unmarked): its image files are kept.
-    #[cfg(test)]
-    pub fn replace(&self, old: &Item, new: &Item) -> Result<(), String> {
-        self.replace_pending(vec![(old.clone(), new.clone())])?
-            .recv()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .collect()
-    }
-
     /// Vrai après un nettoyage échoué : un ancien texte en clair peut subsister
     /// dans les fichiers de la base jusqu'à la prochaine tentative réussie.
     pub fn clear_text_may_remain(&self) -> bool {
         self.clear_text_may_remain.load(Ordering::Relaxed)
     }
 
+    /// Same content, stored differently (marked or unmarked): its image files are kept.
     /// Enqueue while holding the history lock, then wait after releasing it.
     pub fn replace_pending(&self, pairs: Vec<(Item, Item)>) -> Result<Receiver<Replaced>, String> {
         let (tx, rx) = mpsc::channel();
@@ -215,7 +220,7 @@ fn worker(
     keys: KeyProvider,
     clear_text_may_remain: Arc<AtomicBool>,
     rx: Receiver<Cmd>,
-    ready: Sender<Result<Vec<Item>, String>>,
+    ready: SyncSender<Result<Vec<Item>, String>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -243,12 +248,16 @@ fn worker(
     }
     match rt.block_on(db.load_initial(&db_path, legacy_json.as_deref())) {
         Ok(items) => {
+            if ready.send(Ok(items)).is_err() {
+                log::warn!("ouverture de la base abandonnée : images de la session conservées");
+                return;
+            }
             // Before the watcher starts writing files, recover deferred cleanup
             // and interrupted pin copies. Each folder has independent ownership.
             if let Some(dir) = &images_dir {
                 rt.block_on(db.sweep_images(dir, &["items"]));
             }
-            let _ = ready.send(Ok(items));
+            drop(ready);
         }
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -1006,6 +1015,54 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::History;
+    use crate::logging::LockExt;
+    use std::sync::Mutex;
+
+    fn shared_history(store: &Store, items: Vec<Item>) -> Arc<Mutex<History>> {
+        Arc::new(Mutex::new(History::with_store(store.clone(), items)))
+    }
+
+    fn mark_first(history: &Arc<Mutex<History>>, sensitive: bool) -> Result<bool, String> {
+        let first = history.lock_safe().items()[0].clone();
+        History::set_sensitive_shared(history, &first, sensitive)
+    }
+
+    #[test]
+    fn abandoned_open_keeps_the_images_of_the_running_session() {
+        let dir = temp_dir("abandoned-open");
+        let path = dir.join("h.db");
+        let images = dir.join("images");
+        let k = [6; 32];
+        let (store, _) = Store::open(path.clone(), None, None, keys(k)).unwrap();
+        store.upsert(&secret("protected", 1));
+        store.close(Duration::from_secs(5));
+
+        let (answer_tx, answer_rx) = mpsc::channel::<()>();
+        let (alive_tx, alive_rx) = mpsc::channel::<()>();
+        let opened = Store::open_within(
+            Duration::from_millis(50),
+            path,
+            None,
+            Some(images.clone()),
+            Box::new(move || {
+                let _worker_alive = &alive_tx;
+                answer_rx.recv().unwrap();
+                Ok(k)
+            }),
+        );
+        assert!(opened.is_err());
+        let saved = crate::media::save_rgba(&images, 4, 4, vec![3; 64], &Cipher::new(&k)).unwrap();
+        answer_tx.send(()).unwrap();
+        assert_eq!(
+            alive_rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the abandoned worker must stop"
+        );
+        assert!(crate::media::full_path(&images, &saved.hash).is_file());
+        assert!(crate::media::thumb_path(&images, &saved.hash).is_file());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn startup_recovers_deferred_image_cleanup_only_with_readable_references() {
@@ -1258,13 +1315,14 @@ mod tests {
                     store.upsert(&plain);
                     store.tabs(None).unwrap();
                 }
+                let history = shared_history(&store, vec![item(marker, 1)]);
                 let blocker = Raw::open(&path);
                 blocker.block_rebuild();
                 if pinned {
                     let tabs = store.tabs(Some(TabEdit::Pin(tab, hidden))).unwrap();
                     assert!(tabs[0].items[0].item.sensitive);
                 } else {
-                    store.replace(&item(marker, 1), &hidden).unwrap();
+                    assert_eq!(mark_first(&history, true), Ok(true));
                 }
                 store.tabs(None).unwrap();
                 assert!(store.clear_text_may_remain(), "the user must be told");
@@ -1321,8 +1379,6 @@ mod tests {
 
     #[test]
     fn database_is_rebuilt_only_for_replaced_clear_text_and_once_per_batch() {
-        use crate::history::History;
-        use std::sync::Mutex;
         let dir = temp_dir("rebuild-count");
         let path = dir.join("h.db");
         let (store, _) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
@@ -1344,7 +1400,7 @@ mod tests {
         assert_eq!(rebuilds(&path), before, "no clear text was replaced");
 
         let (store, _) = Store::open(path.clone(), None, None, keys([8; 32])).unwrap();
-        let history = Arc::new(Mutex::new(History::with_store(store.clone(), items)));
+        let history = shared_history(&store, items);
         assert_eq!(History::reclassify_shared(&history, true), Ok(3));
         store.close(Duration::from_secs(5));
         assert_eq!(rebuilds(&path), before + 1);
@@ -1361,8 +1417,8 @@ mod tests {
         let (store, _) = Store::open(path.clone(), None, None, refuse).unwrap();
         let detected = secret("wrongly detected", 1);
         store.upsert(&detected);
-        let mut h = crate::history::History::with_store(store.clone(), vec![detected]);
-        assert!(h.set_sensitive(0, false));
+        let history = shared_history(&store, vec![detected]);
+        assert_eq!(mark_first(&history, false), Ok(true));
         store.close(Duration::from_secs(5));
         let (store, items) = Store::open(path, None, None, keys([7; 32])).unwrap();
         assert_eq!(items, vec![item("wrongly detected", 1)]);
@@ -1383,12 +1439,12 @@ mod tests {
         )
         .unwrap();
         store.upsert(&plain);
-        let mut h = crate::history::History::with_store(store.clone(), vec![plain.clone()]);
+        let history = shared_history(&store, vec![plain.clone()]);
         assert!(
-            !h.set_sensitive(0, true),
+            mark_first(&history, true).is_err(),
             "failed encryption must not mark the item"
         );
-        assert!(!h.items()[0].sensitive);
+        assert!(!history.lock_safe().items()[0].sensitive);
         store.close(Duration::from_secs(5));
         let (store, items) = Store::open(path, None, None, keys([7; 32])).unwrap();
         assert_eq!(items.len(), 1);
@@ -1461,7 +1517,7 @@ mod tests {
 
     #[test]
     fn pinned_secrets_are_acknowledged_encrypted_and_survive_history_cleanup() {
-        use crate::history::{History, Limits};
+        use crate::history::Limits;
         let k = crypto::generate_key();
         let dir = temp_dir("tabs-secrets");
         let path = dir.join("h.db");
@@ -1476,14 +1532,17 @@ mod tests {
                 item("very long\npublic template\n", 1),
             )))
             .unwrap();
-        let mut h = History::with_store(store.clone(), vec![secret("other password", 1)]);
+        let history = shared_history(&store, vec![secret("other password", 1)]);
+        let mut h = history.lock_safe();
         assert_eq!(h.search_tab(Some(tab), "Pinned").len(), 0);
         assert_eq!(h.search_tab(Some(tab), "PUBLIC"), vec![1]);
         assert_eq!(h.search("public"), Vec::<usize>::new());
         assert_eq!(h.search_tab(Some(tab), "").len(), 2);
         assert_eq!(h.remove_sensitive(), 1);
         h.push_item(item("Xk9#mL2$pQ8!vR", 1));
-        assert_eq!(h.reclassify_probable_passwords(false), 1);
+        drop(h);
+        assert_eq!(History::reclassify_shared(&history, false), Ok(1));
+        let mut h = history.lock_safe();
         h.set_limits(
             Limits {
                 max_items: 1,
@@ -1673,7 +1732,6 @@ mod tests {
 
     #[test]
     fn marking_and_unmarking_an_image_keeps_its_files_until_it_is_deleted() {
-        use crate::history::History;
         let k = crypto::generate_key();
         let dir = temp_dir("mark-image");
         let images = dir.join("images");
@@ -1687,13 +1745,11 @@ mod tests {
         };
         let full = crate::media::full_path(&images, &saved.hash);
         store.upsert(&image);
-        let mut items = vec![image];
+        let history = shared_history(&store, vec![image]);
         for sensitive in [true, false, true] {
-            let mut h = History::with_store(store.clone(), items);
-            assert!(h.set_sensitive(0, sensitive));
+            assert_eq!(mark_first(&history, sensitive), Ok(true));
             store.tabs(None).unwrap();
             assert!(full.exists(), "sensitive={sensitive}");
-            items = h.items().to_vec();
         }
         store.close(Duration::from_secs(5));
 
