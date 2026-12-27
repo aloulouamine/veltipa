@@ -318,6 +318,8 @@ impl Db {
     async fn open(path: &Path, keys: KeyProvider) -> Result<Db, String> {
         let path_str = path.to_str().ok_or("chemin de base non UTF-8")?;
         let database = turso::Builder::new_local(path_str)
+            // Rebuild free/overflow pages when formerly plain text becomes secret.
+            .experimental_vacuum(true)
             .build()
             .await
             .map_err(|e| format!("ouverture de {path_str} : {e}"))?;
@@ -528,6 +530,28 @@ impl Db {
             )
             .await
             .map_err(|e| e.to_string())?;
+        if item.sensitive {
+            self.scrub_plaintext().await?;
+        }
+        Ok(())
+    }
+
+    async fn scrub_plaintext(&self) -> Result<(), String> {
+        self.exec("VACUUM").await?;
+        self.checkpoint().await
+    }
+
+    async fn checkpoint(&self) -> Result<(), String> {
+        let mut rows = self
+            .conn
+            .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().await.map_err(|e| e.to_string())? {
+            if !matches!(row.get_value(0), Ok(turso::Value::Integer(0))) {
+                return Err("database checkpoint busy".into());
+            }
+        }
         Ok(())
     }
 
@@ -729,10 +753,7 @@ impl Db {
         }
         if upgraded > 0 {
             log::info!("{upgraded} mot(s) de passe stocké(s) en clair désormais chiffré(s)");
-            // Purge les anciennes pages contenant le texte en clair (si pris en charge).
-            if let Err(e) = self.exec("VACUUM").await {
-                log::warn!("VACUUM indisponible ({e}) : d'anciennes données peuvent subsister");
-            }
+            self.scrub_plaintext().await?;
         }
         if undecryptable > 0 {
             log::warn!("{undecryptable} mot(s) de passe non déchiffrable(s) (clé absente ou différente) : masqués");
@@ -810,6 +831,9 @@ impl Db {
         .await;
         self.exec(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })
             .await?;
+        if result.is_ok() && item.sensitive {
+            self.scrub_plaintext().await?;
+        }
         result
     }
 
@@ -860,6 +884,60 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marking_scrubs_plaintext_from_database_and_wal_even_when_fragmented() {
+        for pinned in [false, true] {
+            let dir = temp_dir(if pinned { "scrub-pin" } else { "scrub-history" });
+            let path = dir.join("history.db");
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut db = Db::open(&path, keys([8; 32])).await.unwrap();
+                let marker = "unique-old-plaintext-needle-8e513b7c";
+                let plain = Item::text(marker.repeat(600), 1, false);
+                // Force overflow pages and free pages, including an older deleted copy.
+                for n in 0..24 {
+                    db.upsert(&Item::text(
+                        format!("filler{n}{}", "x".repeat(9000)),
+                        n,
+                        false,
+                    ))
+                    .await
+                    .unwrap();
+                }
+                db.upsert(&plain).await.unwrap();
+                db.checkpoint().await.unwrap();
+                db.delete(&plain).await.unwrap();
+                db.exec("DELETE FROM items WHERE copied_at % 2 = 0")
+                    .await
+                    .unwrap();
+                db.checkpoint().await.unwrap();
+                let mut secret = plain.clone();
+                secret.sensitive = true;
+                if pinned {
+                    db.edit_tab(TabEdit::Add("Secrets".into())).await.unwrap();
+                    db.edit_tab(TabEdit::Pin(1, plain)).await.unwrap();
+                    let id = db.tabs().await.unwrap()[0].items[0].id;
+                    db.edit_tab(TabEdit::UpdateItem(id, secret)).await.unwrap();
+                } else {
+                    db.upsert(&plain).await.unwrap();
+                    db.upsert_replacing(&secret, Some(&plain)).await.unwrap();
+                }
+                for file in [&path, &path.with_extension("db-wal")] {
+                    let bytes = std::fs::read(file).unwrap_or_default();
+                    assert!(
+                        !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()),
+                        "plaintext remains in {}, pinned={pinned}",
+                        file.display()
+                    );
+                }
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 
     #[test]
     fn refused_key_keeps_history_marking_unchanged_on_disk_and_in_memory() {

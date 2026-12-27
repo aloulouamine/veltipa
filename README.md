@@ -129,6 +129,7 @@ En arabe, toute l'interface passe de droite à gauche. Un texte arabe copié s'a
 - **Chiffrement** : si vous choisissez de garder les mots de passe, ils sont chiffrés en AES-256-GCM, affichés masqués (••••) et exclus de la recherche. Images et vignettes sont chiffrées avec une sous-clé de la même clé, liée à leur nom. La clé de 256 bits vit dans le **trousseau macOS** (service `com.amine.copyq-rs`) ; doublons et suppressions passent par une empreinte HMAC-SHA256.
 - **Jamais en clair** : si le trousseau est inaccessible, un mot de passe reste en mémoire et une image n'est pas gardée. Les données en clair des anciennes versions sont chiffrées au lancement.
 - Marquer après coup un élément de l'historique exige la clé avant de remplacer sa ligne. Si le trousseau refuse l'accès, l'élément reste inchangé et un message signale l'échec.
+- Après l'écriture d'un secret, la base est reconstruite (`VACUUM`, activé explicitement dans Turso), puis son journal est tronqué. Un checkpoint seul ne suffit pas : les pages libres peuvent encore contenir l'ancien texte. Les tests recherchent les anciens octets dans `history.db` et `history.db-wal`, y compris avec des pages libres et des textes sur plusieurs pages. Cela ne purge pas les sauvegardes ni les anciennes copies conservées par le système de fichiers.
 
 ## Où sont mes données ?
 
