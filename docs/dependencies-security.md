@@ -19,14 +19,26 @@ La branche `rustix 0.38` n'est pas concernée par ce dernier avis.
 
 Le workflow `audit.yml` fonctionne sur une image macOS 15 supportée, chaque lundi
 à 06:23 UTC, manuellement et sur les changements de manifestes/lockfiles. Il
-utilise cargo-audit 0.23.0 avec une base RustSec actualisée. **Une vulnérabilité
-sur n'importe quel paquet du lockfile fait échouer le job**, y compris si le
-paquet n'est pas utilisé sur macOS. Les journaux restent accessibles pendant
-14 jours dans l'artefact `dependency-audit-<run_id>-<run_attempt>`, même après un
-échec ; ce workflow ne publie plus une branche `ci-audit`.
+utilise cargo-audit 0.23.0 avec une base RustSec actualisée. **Hormis les deux
+exceptions ci-dessous, une vulnérabilité sur n'importe quel paquet du lockfile
+fait échouer le job**, y compris si le paquet n'est pas utilisé sur macOS. Les
+journaux restent accessibles pendant 14 jours dans l'artefact
+`dependency-audit-<run_id>-<run_attempt>`, même après un échec ; ce workflow ne
+publie plus une branche `ci-audit`.
 
-Les avertissements de RustSec (`unsound`, non maintenu, yanked) restent affichés,
-sans liste d'avis ignorés. **Un avertissement sur un paquet présent dans un graphe
+### Exceptions RustSec
+
+Seuls les deux avis suivants sont ignorés par `cargo audit` :
+
+| Avis | Paquet | Justification et chemin | Réexamen |
+|---|---|---|---|
+| [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html), non maintenu | chrono 0.4.45 | Avis informatif sans faille ni version corrigée ; veltipa → turso → turso_core/turso_ext → chrono | 2027-03-01, ou dès qu'une version de turso sans chrono existe |
+| [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html), déni de service D-Bus | zbus 5.19.0 | Corrigé dans zbus 6.9.0 ; eframe → egui-winit → accesskit_winit → accesskit_unix → zbus, également requis en version 5 par les crates atspi. Ce chemin Linux est absent des graphes macOS Apple Silicon et Intel | 2027-03-01, dès qu'accesskit_unix accepte zbus 6.9.0, ou si Linux devient une cible |
+
+Toute autre vulnérabilité reste bloquante.
+
+Hors de ces exceptions, les avertissements de RustSec (`unsound`, non maintenu,
+yanked) restent affichés. **Un avertissement sur un paquet présent dans un graphe
 macOS (Apple Silicon ou Intel, dépendances normales et de compilation) fait aussi
 échouer le job** : par exemple un retour de rustix 1.x sous 1.1.6
 (RUSTSEC-2026-0486, `unsound`). Le détail figure dans `audit-macos-warnings.log`.
