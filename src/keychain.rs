@@ -51,19 +51,21 @@ fn ensure_no_encrypted_data(dir: &Path, encrypted_rows: Option<bool>) -> Result<
     if has_rows {
         return Err(refused.into());
     }
-    let images = match std::fs::read_dir(dir.join("images")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(unreadable(e)),
-    };
-    for entry in images {
-        if entry
-            .map_err(unreadable)?
-            .path()
-            .extension()
-            .is_some_and(|ext| ext == "enc")
-        {
-            return Err(refused.into());
+    for folder in ["images", "pinned-images"] {
+        let images = match std::fs::read_dir(dir.join(folder)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(unreadable(e)),
+        };
+        for entry in images {
+            if entry
+                .map_err(unreadable)?
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "enc")
+            {
+                return Err(refused.into());
+            }
         }
     }
     Ok(())
@@ -218,11 +220,13 @@ mod tests {
 
     #[test]
     fn encrypted_images_prevent_replacement_of_missing_key() {
-        let dir = temp_dir();
-        std::fs::create_dir(dir.join("images")).unwrap();
-        std::fs::write(dir.join("images").join("abc.png.enc"), b"chiffre").unwrap();
-        assert!(!creates_key(&dir, Some(false)));
-        std::fs::remove_dir_all(dir).unwrap();
+        for folder in ["images", "pinned-images"] {
+            let dir = temp_dir();
+            std::fs::create_dir(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("abc.png.enc"), b"chiffre").unwrap();
+            assert!(!creates_key(&dir, Some(false)), "{folder}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
