@@ -4,8 +4,8 @@
 //! Toute la base vit dans un thread dédié : l'interface et la surveillance du
 //! presse-papiers lui envoient des commandes par canal. Les copies et suppressions
 //! ne bloquent jamais l'appelant ; les onglets et le marquage attendent une réponse
-//! sans garder le verrou de l'historique. Tout accès SQL est confiné à ce module, ce qui permet de changer de
-//! moteur (rusqlite…) sans toucher au reste.
+//! sans garder le verrou de l'historique. Tout accès SQL est confiné à ce module, ce
+//! qui permet de changer de moteur (rusqlite…) sans toucher au reste.
 //!
 //! Les mots de passe (`Item::sensitive`) sont chiffrés avant d'être écrits
 //! (voir `crypto`) avec une clé obtenue *à la demande* auprès d'un fournisseur

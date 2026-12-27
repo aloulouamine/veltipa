@@ -26,7 +26,7 @@ pub const MAX_TOTAL_BYTES: usize = 200_000_000;
 pub enum ItemKind {
     #[default]
     Text,
-    /// `text` = empreinte de l'image (fichier `images/<empreinte>.png`).
+    /// `text` = empreinte de l'image (fichiers : voir `media`).
     Image,
     /// `text` = chemins des fichiers copiés, un par ligne.
     Files,
@@ -89,8 +89,9 @@ pub struct ItemCache {
     identity: Arc<()>,
 }
 
-/// Une copie d'élément (envoi à la base, recopie…) repart d'un cache vide :
-/// inutile de dupliquer la clé de recherche, aussi longue que le texte.
+/// Une copie d'élément (envoi à la base, recopie…) garde son identité, mais
+/// repart de valeurs dérivées vides : inutile de dupliquer la clé de recherche, aussi
+/// longue que le texte.
 impl Clone for ItemCache {
     fn clone(&self) -> Self {
         Self {
