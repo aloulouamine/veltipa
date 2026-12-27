@@ -213,12 +213,6 @@ pub fn default_db_path() -> PathBuf {
     crate::history::data_dir().join("history.db")
 }
 
-/// Vrai si des images peuvent n'être citées que par un ancien historique non importé.
-fn legacy_import_incomplete(json: &Path) -> bool {
-    json.with_extension("json.incomplete").exists()
-        || (json.exists() && crate::history::read_legacy_json(json).is_none())
-}
-
 fn worker(
     db_path: PathBuf,
     legacy_json: Option<PathBuf>,
@@ -260,11 +254,7 @@ fn worker(
             }
             // Before the watcher starts writing files, recover deferred cleanup
             // and interrupted pin copies. Each folder has independent ownership.
-            if legacy_json.as_deref().is_some_and(legacy_import_incomplete) {
-                log::warn!(
-                    "images conservées : l'ancien historique n'a pas été entièrement importé"
-                );
-            } else if let Some(dir) = &images_dir {
+            if let Some(dir) = &images_dir {
                 rt.block_on(db.sweep_images(dir, &["items"]));
             }
             drop(ready);
@@ -1025,40 +1015,27 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
-    /// Importe l'ancien fichier JSON (du plus ancien au plus récent), puis le renomme :
-    /// `.migrated` si chaque élément a été enregistré, `.incomplete` sinon.
+    /// Importe l'ancien fichier JSON (du plus ancien au plus récent), puis le renomme.
     async fn migrate_json(&mut self, json: &Path) -> Result<usize, String> {
         let Some(mut legacy) = crate::history::read_legacy_json(json) else {
             return Ok(0);
         };
         legacy.reverse();
-        let mut imported = 0;
         for item in &legacy {
-            match self.upsert(item).await {
-                Ok(()) => imported += 1,
-                Err(e) => log::warn!("élément non importé : {e}"),
+            if let Err(e) = self.upsert(item).await {
+                log::warn!("élément non importé : {e}");
             }
         }
-        let extension = if imported == legacy.len() {
-            "json.migrated"
-        } else {
-            "json.incomplete"
-        };
-        let mut done = json.with_extension(extension);
-        let mut copy = 1;
-        while done.exists() {
-            done = json.with_extension(format!("{extension}.{copy}"));
-            copy += 1;
-        }
+        let done = json.with_extension("json.migrated");
         if let Err(e) = std::fs::rename(json, &done) {
             log::warn!("migration faite mais {} non renommé : {e}", json.display());
         }
         log::info!(
-            "{imported}/{} éléments importés depuis {}",
+            "{} éléments importés depuis {}",
             legacy.len(),
             json.display()
         );
-        Ok(imported)
+        Ok(legacy.len())
     }
 }
 
@@ -2316,131 +2293,6 @@ mod tests {
         let (store, items) = Store::open(db, None, Some(images), keys(k)).unwrap();
         store.close(Duration::from_secs(5));
         assert_eq!(items, vec![files]);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn corrupt_legacy_json_keeps_history_images() {
-        let dir = temp_dir("corrupt-legacy-json");
-        let json = dir.join("history.json");
-        let images = dir.join("images");
-        let image = crate::media::full_path(&images, "legacy-only");
-        std::fs::create_dir_all(&images).unwrap();
-        std::fs::write(&image, b"encrypted legacy image").unwrap();
-        std::fs::write(&json, b"{not valid json").unwrap();
-
-        let (store, items) = Store::open(
-            dir.join("h.db"),
-            Some(json.clone()),
-            Some(images.clone()),
-            keys([4; 32]),
-        )
-        .unwrap();
-        store.tabs(None).unwrap(); // barrier: startup cleanup has been considered
-        assert!(items.is_empty());
-        assert!(json.exists(), "an unreadable file must stay in place");
-        assert!(
-            image.exists(),
-            "unknown legacy references must prevent the startup sweep"
-        );
-
-        let saved =
-            crate::media::save_rgba(&images, 4, 4, vec![3; 64], &Cipher::new(&[4; 32])).unwrap();
-        let copied = Item {
-            kind: ItemKind::Image,
-            ..item(&saved.hash, 1)
-        };
-        store.upsert(&copied);
-        store.delete(&copied);
-        store.tabs(None).unwrap();
-        assert!(!crate::media::full_path(&images, &saved.hash).exists());
-        assert!(!crate::media::thumb_path(&images, &saved.hash).exists());
-        assert!(image.exists(), "a deletion only releases its own files");
-
-        store.close(Duration::from_secs(5));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn partial_legacy_import_keeps_images_and_is_not_repeated() {
-        let dir = temp_dir("partial-legacy-json");
-        let json = dir.join("history.json");
-        let incomplete = dir.join("history.json.incomplete");
-        let images = dir.join("images");
-        let image = crate::media::full_path(&images, "protected-image");
-        std::fs::create_dir_all(&images).unwrap();
-        std::fs::write(&image, b"encrypted legacy image").unwrap();
-        let content = r#"{"version":1,"items":[
-            {"text":"ordinary","copied_at":20},
-            {"text":"protected-image","copied_at":10,"sensitive":true,"kind":"image"}
-        ]}"#;
-        std::fs::write(&json, content).unwrap();
-        let open = || {
-            let (store, items) = Store::open(
-                dir.join("h.db"),
-                Some(json.clone()),
-                Some(images.clone()),
-                Box::new(|| Err("key refused".into())),
-            )
-            .unwrap();
-            store.tabs(None).unwrap(); // barrier: startup cleanup has been considered
-            let texts: Vec<_> = items.into_iter().map(|item| item.text).collect();
-            (store, texts)
-        };
-
-        for launch in 1..=2 {
-            let (store, texts) = open();
-            assert_eq!(texts, vec!["ordinary"], "launch {launch}");
-            assert!(!json.exists(), "launch {launch}");
-            assert_eq!(std::fs::read_to_string(&incomplete).unwrap(), content);
-            assert!(
-                image.exists(),
-                "launch {launch}: the failed item's image must be kept"
-            );
-            if launch == 2 {
-                store.clear();
-            }
-            store.close(Duration::from_secs(5));
-        }
-
-        let (store, texts) = open();
-        assert!(texts.is_empty(), "cleared history must not come back");
-        assert!(incomplete.exists(), "clearing leaves the old file alone");
-        assert!(!image.exists(), "clearing releases every history image");
-        store.close(Duration::from_secs(5));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn full_legacy_import_sweeps_orphans_and_keeps_earlier_backups() {
-        let dir = temp_dir("full-legacy-json");
-        let json = dir.join("history.json");
-        let backup = dir.join("history.json.migrated");
-        let images = dir.join("images");
-        let orphan = crate::media::full_path(&images, "orphan");
-        std::fs::create_dir_all(&images).unwrap();
-        std::fs::write(&orphan, b"unreferenced image").unwrap();
-        std::fs::write(&backup, b"earlier backup").unwrap();
-        std::fs::write(
-            &json,
-            r#"{"version":1,"items":[{"text":"ordinary","copied_at":20}]}"#,
-        )
-        .unwrap();
-
-        let (store, items) = Store::open(
-            dir.join("h.db"),
-            Some(json.clone()),
-            Some(images),
-            keys([4; 32]),
-        )
-        .unwrap();
-        store.tabs(None).unwrap(); // barrier: startup cleanup has completed
-        assert_eq!(items.len(), 1);
-        assert!(!json.exists());
-        assert_eq!(std::fs::read(&backup).unwrap(), b"earlier backup");
-        assert!(!orphan.exists());
-
-        store.close(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
     }
 
