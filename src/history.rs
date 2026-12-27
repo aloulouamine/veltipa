@@ -564,7 +564,14 @@ impl History {
                 && crate::pasteboard::looks_like_password(&it.text)
         };
         if keep {
-            return Self::mark_shared(history, true, probable);
+            let mut changed = Self::mark_shared(history, true, probable)?;
+            // Un élément recopié pendant l'attente de la clé a été réenregistré en clair.
+            loop {
+                match Self::mark_shared(history, true, probable)? {
+                    0 => return Ok(changed),
+                    n => changed += n,
+                }
+            }
         }
         let mut h = history.lock_safe();
         let targets: Vec<usize> = (0..h.items.len())
@@ -860,6 +867,69 @@ mod tests {
             store.close(Duration::from_secs(5));
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn password_recopied_while_detection_waits_for_the_key_is_still_marked() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("veltipa-detect-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("h.db");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            None,
+            Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok([7; 32])
+            }),
+        )
+        .unwrap();
+        let password = "Xk9#mL2$pQ8!vR";
+        let items = vec![
+            Item::text("ordinary text", 2, false),
+            Item::text(password, 1, false),
+        ];
+        for item in items.iter().rev() {
+            store.upsert(item);
+        }
+        let h = Arc::new(Mutex::new(History::with_store(store.clone(), items)));
+        let detector_h = h.clone();
+        let detector = std::thread::spawn(move || History::reclassify_shared(&detector_h, true));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let mut h = h.lock_safe();
+            let pasted = h.items()[1].clone();
+            assert!(h.push_item(pasted));
+        }
+        release_tx.send(()).unwrap();
+        assert_eq!(detector.join().unwrap(), Ok(1));
+        let expected = [
+            (password.to_string(), true),
+            ("ordinary text".to_string(), false),
+        ];
+        let state = |items: &[Item]| {
+            items
+                .iter()
+                .map(|i| (i.text.clone(), i.sensitive))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(state(h.lock_safe().items()), expected);
+        store.close(Duration::from_secs(5));
+        for file in [&path, &path.with_extension("db-wal")] {
+            let bytes = fs::read(file).unwrap_or_default();
+            assert!(!bytes
+                .windows(password.len())
+                .any(|w| w == password.as_bytes()));
+        }
+        let (store, saved) = Store::open(path, None, None, Box::new(|| Ok([7; 32]))).unwrap();
+        assert_eq!(state(&saved), expected);
+        store.close(Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
