@@ -206,8 +206,7 @@ impl Encoder {
                     h.set_image_meta(&hash, media::describe(width, height, size));
                 } else {
                     // Supprimée (ou évincée) pendant l'encodage : pas de fichier orphelin.
-                    drop(h);
-                    media::remove(&self.dir, &hash);
+                    h.cleanup_image(&self.dir, &hash);
                 }
             }
             Err(e) => {

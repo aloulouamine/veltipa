@@ -2,10 +2,12 @@
 //!
 //! - `row` : calcul et dessin des lignes de la liste ;
 //! - `settings_panel` : panneau « Réglages » (onglets Général et Limites) ;
+//! - `tabs` : onglets épinglés et leurs dialogues ;
 //! - `widgets` : petits composants réutilisables.
 
 mod row;
 mod settings_panel;
+mod tabs;
 mod widgets;
 
 pub(crate) use widgets::RTL_FAMILY;
@@ -34,6 +36,8 @@ struct Toast {
     error: bool,
 }
 
+type QueryRows = (Option<i64>, u64, String, Arc<Vec<Row>>);
+
 pub struct CopyApp {
     history: Arc<Mutex<History>>,
     /// Réglages et états partagés avec la surveillance du presse-papiers.
@@ -41,6 +45,10 @@ pub struct CopyApp {
     clipboard: Option<arboard::Clipboard>,
     query: String,
     selected: usize,
+    selected_tab: Option<i64>,
+    tab_dialog: Option<tabs::Dialog>,
+    focus_dialog: bool,
+    scroll_to_tab: bool,
     scroll_to_selected: bool,
     settings: Settings,
     /// Vignettes chargées (empreinte → texture), `None` si illisible.
@@ -55,11 +63,11 @@ pub struct CopyApp {
     last_expire: Instant,
     login_status: login_item::Status,
     toast: Option<Toast>,
-    /// (version de l'historique, requête) → lignes.
-    cache: Option<(u64, String, Arc<Vec<Row>>)>,
-    /// Lignes de tous les éléments (par version de l'historique) : la recherche ne
+    /// (onglet, version, requête) → lignes.
+    cache: Option<QueryRows>,
+    /// Lignes de tous les éléments (par onglet et version) : la recherche ne
     /// fait plus que filtrer, sans recalculer aperçus ni accès disque à chaque frappe.
-    all_rows: Option<(u64, Arc<Vec<Row>>)>,
+    all_rows: Option<(Option<i64>, u64, Arc<Vec<Row>>)>,
     tray: Option<tray::Tray>,
     _hotkey: Option<global_hotkey::GlobalHotKeyManager>,
 }
@@ -119,6 +127,10 @@ impl CopyApp {
             // Captures CI : recherche déjà saisie.
             query: std::env::var("VELTIPA_QUERY").unwrap_or_default(),
             selected: 0,
+            selected_tab: None,
+            tab_dialog: None,
+            focus_dialog: false,
+            scroll_to_tab: true,
             scroll_to_selected: false,
             settings,
             thumbs: HashMap::new(),
@@ -150,46 +162,47 @@ impl CopyApp {
 
     fn rows(&mut self) -> Arc<Vec<Row>> {
         let h = self.history.lock_safe();
-        if let Some((version, query, rows)) = &self.cache {
-            if *version == h.version() && *query == self.query {
+        let version = h.tab_version(self.selected_tab);
+        if let Some((tab, cached_version, query, rows)) = &self.cache {
+            if *tab == self.selected_tab && *cached_version == version && *query == self.query {
                 return rows.clone();
             }
         }
-        if self.all_rows.as_ref().map(|(v, _)| *v) != Some(h.version()) {
+        if self.all_rows.as_ref().map(|(t, v, _)| (*t, *v)) != Some((self.selected_tab, version)) {
             let all: Vec<Row> = h
-                .items()
-                .iter()
+                .tab_items(self.selected_tab)
+                .into_iter()
                 .enumerate()
                 .map(|(i, it)| build_row(i, it))
                 .collect();
-            self.all_rows = Some((h.version(), Arc::new(all)));
+            self.all_rows = Some((self.selected_tab, version, Arc::new(all)));
             // Vignette absente : l'image était peut-être encore en cours d'écriture.
             self.thumbs.retain(|_, t| t.is_some());
         }
         let all = self
             .all_rows
             .as_ref()
-            .map(|(_, r)| r.clone())
+            .map(|(_, _, r)| r.clone())
             .unwrap_or_default();
         let rows: Arc<Vec<Row>> = if self.query.trim().is_empty() {
             all
         } else {
             Arc::new(
-                h.search(&self.query)
+                h.search_tab(self.selected_tab, &self.query)
                     .into_iter()
                     .filter_map(|i| all.get(i).cloned())
                     .collect(),
             )
         };
-        self.cache = Some((h.version(), self.query.clone(), rows.clone()));
+        self.cache = Some((self.selected_tab, version, self.query.clone(), rows.clone()));
         rows
     }
 
-    /// Remet l'élément dans le presse-papiers et le remonte en tête.
+    /// Remet l'élément dans le presse-papiers et, dans l'historique, le remonte en tête.
     fn copy_item(&mut self, ctx: &egui::Context, index: usize) {
         let item = {
             let h = self.history.lock_safe();
-            match h.items().get(index) {
+            match h.tab_item(self.selected_tab, index) {
                 Some(it) => it.clone(),
                 None => return,
             }
@@ -204,7 +217,9 @@ impl CopyApp {
         }
         // Cette écriture vient de nous : la surveillance ne doit pas la réenregistrer.
         self.shared.mark_own_write();
-        self.history.lock_safe().push_item(item);
+        if self.selected_tab.is_none() {
+            self.history.lock_safe().push_item(item);
+        }
         self.selected = 0;
         self.scroll_to_selected = true;
         if self.settings.auto_paste {
@@ -228,7 +243,14 @@ impl CopyApp {
     }
 
     fn delete_item(&mut self, index: usize) {
-        self.history.lock_safe().remove(index);
+        if let Some(tab) = self.selected_tab {
+            let id = self.history.lock_safe().pinned_id(tab, index);
+            if let Some(id) = id {
+                self.edit_tab(crate::storage::TabEdit::DeleteItem(id));
+            }
+        } else {
+            self.history.lock_safe().remove(index);
+        }
         self.prune_thumbs();
     }
 
@@ -238,7 +260,7 @@ impl CopyApp {
         self.prune_thumbs();
     }
 
-    /// Libère les textures des vignettes dont l'image n'est plus dans l'historique.
+    /// Libère les textures des vignettes dont l'image n'est ni dans l'historique ni épinglée.
     fn prune_thumbs(&mut self) {
         if self.thumbs.is_empty() {
             return;
@@ -273,6 +295,23 @@ impl CopyApp {
     }
 
     fn toggle_sensitive(&mut self, index: usize) {
+        if let Some(tab) = self.selected_tab {
+            let edit = {
+                let h = self.history.lock_safe();
+                h.pinned_id(tab, index)
+                    .zip(h.tab_item(Some(tab), index).cloned())
+            };
+            if let Some((id, mut item)) = edit {
+                if item.kind != history::ItemKind::Text && !item.sensitive {
+                    self.notify_error(t!("tabs.mark_text_only"));
+                    return;
+                }
+                item.sensitive = !item.sensitive;
+                item.cache = Default::default();
+                self.edit_tab(crate::storage::TabEdit::UpdateItem(id, item));
+            }
+            return;
+        }
         let now_sensitive = {
             let mut h = self.history.lock_safe();
             let Some(current) = h.items().get(index).map(|it| it.sensitive) else {
@@ -362,12 +401,15 @@ impl CopyApp {
 }
 
 /// Actions demandées pendant l'image (clavier ou souris), exécutées à la fin,
-/// une fois l'affichage terminé. Priorité : supprimer, puis marquer, puis copier.
+/// une fois l'affichage terminé. Priorité : supprimer, marquer, copier,
+/// épingler, puis modifier.
 #[derive(Default)]
 struct Pending {
     copy: Option<usize>,
     delete: Option<usize>,
     toggle: Option<usize>,
+    pin: Option<usize>,
+    edit: Option<usize>,
 }
 
 impl eframe::App for CopyApp {
@@ -376,17 +418,25 @@ impl eframe::App for CopyApp {
         self.housekeeping(ctx);
 
         let p = theme::palette_ctx(ctx);
+        self.handle_tab_keys(ctx);
         let rows = self.rows();
-        let total = self.history.lock_safe().len();
+        let total = self.history.lock_safe().tab_len(self.selected_tab);
         if self.selected >= rows.len() {
             self.selected = rows.len().saturating_sub(1);
         }
 
         let mut pending = self.handle_keys(ctx, &rows);
+        let previous_tab = self.selected_tab;
         self.header_ui(ui, ctx, &p, rows.len(), total);
+        if self.selected_tab != previous_tab || self.keys_owned_by_panel() {
+            pending = Pending::default();
+        }
+        let rows = self.rows();
+        let total = self.history.lock_safe().tab_len(self.selected_tab);
         self.footer_ui(ui, &p, total);
         self.list_ui(ui, ctx, &p, &rows, total, &mut pending);
         self.show_toast(ctx, &p);
+        self.tab_dialog_ui(ctx, &p);
 
         if let Some(i) = pending.delete {
             self.delete_item(i);
@@ -394,6 +444,10 @@ impl eframe::App for CopyApp {
             self.toggle_sensitive(i);
         } else if let Some(i) = pending.copy {
             self.copy_item(ctx, i);
+        } else if let Some(i) = pending.pin {
+            self.open_pin_dialog(i);
+        } else if let Some(i) = pending.edit {
+            self.open_text_dialog(Some(i));
         }
     }
 }
@@ -426,6 +480,9 @@ impl CopyApp {
 
     /// Navigation clavier : ↑↓, entrée, ⌘⌫, ⌘L, échap.
     fn handle_keys(&mut self, ctx: &egui::Context, rows: &[Row]) -> Pending {
+        if self.keys_owned_by_panel() {
+            return Pending::default();
+        }
         let (up, down, enter, esc, delete, mark) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowUp),
@@ -445,9 +502,7 @@ impl CopyApp {
             self.scroll_to_selected = true;
         }
         if esc {
-            if self.settings_popup.open {
-                self.settings_popup.open = false;
-            } else if self.query.is_empty() {
+            if self.query.is_empty() {
                 platform::hide_window(ctx);
             } else {
                 self.query.clear();
@@ -458,10 +513,11 @@ impl CopyApp {
             copy: current.filter(|_| enter),
             delete: current.filter(|_| delete),
             toggle: current.filter(|_| mark),
+            ..Default::default()
         }
     }
 
-    /// En-tête : zone déplaçable + barre de recherche.
+    /// En-tête : zone déplaçable, barre d'onglets et barre de recherche.
     fn header_ui(
         &mut self,
         root: &mut Ui,
@@ -494,6 +550,7 @@ impl CopyApp {
                     p.text_faint,
                 );
                 ui.add_space(4.0);
+                self.tabs_ui(ui, p);
 
                 Frame::NONE
                     .fill(p.surface)
@@ -540,7 +597,7 @@ impl CopyApp {
             self.scroll_to_selected = true;
         }
         // Garde le focus dans la recherche pour taper directement.
-        if ctx.memory(|m| m.focused().is_none()) {
+        if !self.keys_owned_by_panel() && ctx.memory(|m| m.focused().is_none()) {
             edit.request_focus();
         }
         ui.with_layout(trailing(), |ui| {
@@ -581,7 +638,7 @@ impl CopyApp {
 
     /// « Tout effacer » (avec confirmation) et bouton du panneau « Réglages ».
     fn footer_buttons(&mut self, ui: &mut Ui, p: &Palette, total: usize) {
-        if self.confirm_clear {
+        if self.selected_tab.is_none() && self.confirm_clear {
             if ghost_button(ui, t!("footer.cancel"), p.text_muted, p).clicked() {
                 self.confirm_clear = false;
             }
@@ -592,7 +649,10 @@ impl CopyApp {
                 self.clear_all();
                 self.confirm_clear = false;
             }
-        } else if total > 0 && ghost_button(ui, t!("footer.clear"), p.danger, p).clicked() {
+        } else if self.selected_tab.is_none()
+            && total > 0
+            && ghost_button(ui, t!("footer.clear"), p.danger, p).clicked()
+        {
             self.confirm_clear = true;
         }
         let button = ghost_button(ui, t!("footer.settings"), p.text_muted, p);
@@ -629,6 +689,7 @@ impl CopyApp {
             for (key, label) in [
                 ("⌘⇧Z", t!("keys.open")),
                 ("↑↓", t!("keys.navigate")),
+                ("←→", t!("tabs.navigate")),
                 (t!("keys.enter"), enter),
                 ("⌘⌫", t!("keys.delete")),
                 ("esc", t!("keys.close")),
@@ -654,6 +715,13 @@ impl CopyApp {
             .frame(Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(8, 0)))
             .show(root, |ui| {
                 if rows.is_empty() {
+                    if let Some(tab) = self.selected_tab.filter(|_| total == 0) {
+                        if self.history.lock_safe().tab_locked(tab) == 0 {
+                            ui.add_space(24.0);
+                            widgets::paragraph(ui, t!("tabs.empty"), 14.0, p.text_muted);
+                        }
+                        return;
+                    }
                     empty_state(ui, total == 0, &self.query, p);
                     return;
                 }
@@ -687,12 +755,15 @@ impl CopyApp {
                                 self.scroll_to_selected,
                                 now,
                                 &self.history,
+                                self.selected_tab,
                                 p,
                             );
                             match action {
                                 RowAction::Copy => clicked = Some((pos, row.index)),
                                 RowAction::Delete => pending.delete = Some(row.index),
                                 RowAction::ToggleSensitive => pending.toggle = Some(row.index),
+                                RowAction::Pin => pending.pin = Some(row.index),
+                                RowAction::Edit => pending.edit = Some(row.index),
                                 RowAction::None => {}
                             }
                         }
@@ -718,6 +789,7 @@ impl CopyApp {
         let alpha = (remaining / 0.3).min(1.0);
         let dot = if toast.error { p.danger } else { p.success };
         egui::Area::new(egui::Id::unique("toast"))
+            .order(egui::Order::Tooltip)
             .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -86.0))
             .interactable(false)
             .show(ctx, |ui| {

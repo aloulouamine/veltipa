@@ -182,6 +182,9 @@ impl Default for Limits {
 #[derive(Default)]
 pub struct History {
     items: Vec<Item>,
+    /// Separate ownership: history retention and password cleanup never visit these.
+    pub tabs: Vec<crate::storage::Tab>,
+    tabs_version: u64,
     limits: Limits,
     /// Absent dans les tests unitaires : historique purement en mémoire.
     store: Option<Store>,
@@ -199,11 +202,96 @@ struct OnDisk {
 impl History {
     /// Historique adossé à une base (éléments déjà chargés, du plus récent au plus ancien).
     pub fn with_store(store: Store, items: Vec<Item>) -> Self {
+        let tabs = store.tabs(None).unwrap_or_else(|e| {
+            log::error!("onglets indisponibles : {e}");
+            Vec::new()
+        });
         Self {
             items,
+            tabs,
+            tabs_version: 0,
             store: Some(store),
             version: 0,
             limits: Limits::default(),
+        }
+    }
+
+    pub fn edit_tab(&mut self, edit: crate::storage::TabEdit) -> Result<(), String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| t!("tabs.unavailable").to_string())?;
+        self.tabs = store.tabs(Some(edit))?;
+        self.tabs_version += 1;
+        Ok(())
+    }
+
+    pub fn tab_item(&self, tab: Option<i64>, index: usize) -> Option<&Item> {
+        match tab {
+            None => self.items.get(index),
+            Some(id) => self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)?
+                .items
+                .get(index)
+                .map(|p| &p.item),
+        }
+    }
+
+    pub fn tab_items(&self, tab: Option<i64>) -> Vec<&Item> {
+        match tab {
+            None => self.items.iter().collect(),
+            Some(id) => self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.items.iter().map(|p| &p.item).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn tab_version(&self, tab: Option<i64>) -> u64 {
+        if tab.is_some() {
+            self.tabs_version
+        } else {
+            self.version()
+        }
+    }
+
+    pub fn tab_len(&self, tab: Option<i64>) -> usize {
+        match tab {
+            None => self.len(),
+            Some(id) => self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map_or(0, |t| t.items.len()),
+        }
+    }
+
+    /// Pinned items of this tab that cannot be decrypted.
+    pub fn tab_locked(&self, tab: i64) -> usize {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .map_or(0, |t| t.locked)
+    }
+
+    pub fn pinned_id(&self, tab: i64, index: usize) -> Option<i64> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab)?
+            .items
+            .get(index)
+            .map(|p| p.id)
+    }
+
+    pub fn cleanup_image(&self, dir: &Path, hash: &str) {
+        if let Some(store) = &self.store {
+            store.cleanup_image(hash);
+        } else if !self.has_image(hash) {
+            crate::media::remove(dir, hash);
         }
     }
 
@@ -348,8 +436,7 @@ impl History {
         self.items[index].sensitive = sensitive;
         self.items[index].cache = ItemCache::default();
         if let Some(store) = &self.store {
-            store.delete(&old);
-            store.upsert(&self.items[index]);
+            store.replace(&old, &self.items[index]);
         }
         self.version += 1;
         true
@@ -411,13 +498,18 @@ impl History {
         self.version += 1;
     }
 
+    #[cfg(test)]
+    pub fn search(&self, query: &str) -> Vec<usize> {
+        self.search_tab(None, query)
+    }
+
     /// Indices des éléments correspondant à la requête : chaque mot doit apparaître
     /// (sans tenir compte de la casse ni des accents). Une requête vide renvoie tout.
     /// Les éléments masqués (mots de passe) ne sont jamais retrouvés par la recherche.
-    pub fn search(&self, query: &str) -> Vec<usize> {
+    pub fn search_tab(&self, tab: Option<i64>, query: &str) -> Vec<usize> {
         let words: Vec<String> = query.split_whitespace().map(fold).collect();
-        self.items
-            .iter()
+        self.tab_items(tab)
+            .into_iter()
             .enumerate()
             .filter(|(_, it)| {
                 if words.is_empty() {
@@ -433,10 +525,15 @@ impl History {
             .collect()
     }
 
-    /// Vrai si l'image (par empreinte) est encore dans l'historique.
+    /// Vrai si l'image (par empreinte) est encore dans l'historique ou un onglet épinglé.
     pub fn has_image(&self, hash: &str) -> bool {
         self.items
             .iter()
+            .chain(
+                self.tabs
+                    .iter()
+                    .flat_map(|t| t.items.iter().map(|p| &p.item)),
+            )
             .any(|it| it.kind == ItemKind::Image && it.text == hash)
     }
 

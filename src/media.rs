@@ -12,6 +12,7 @@
 use crate::crypto::Cipher;
 use image::{imageops::FilterType, ImageFormat, RgbaImage};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -302,16 +303,29 @@ pub fn remove(dir: &Path, hash: &str) {
     }
 }
 
-/// Supprime toutes les images.
-pub fn remove_all(dir: &Path) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            if e.path()
+/// Supprime les images, vignettes et fichiers temporaires dont l'empreinte n'est pas
+/// dans `keep`.
+pub fn remove_except(dir: &Path, keep: &HashSet<String>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log::warn!("lecture de {} impossible : {e}", dir.display());
+            return;
+        }
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        let kept = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.split('.').next())
+            .is_some_and(|hash| keep.contains(hash));
+        if !kept
+            && path
                 .extension()
                 .is_some_and(|x| x == "png" || x == "enc" || x == "tmp")
-            {
-                remove_file_logged(&e.path());
-            }
+        {
+            remove_file_logged(&path);
         }
     }
 }
@@ -401,7 +415,7 @@ mod tests {
         assert_eq!((w, h), (4, 2));
         assert!(load_rgba(&dir, "abc", Variant::Thumb, &c).is_ok());
         assert_eq!(migrate_plain(&dir, &c), 0, "rien de plus à faire");
-        remove_all(&dir);
+        remove_except(&dir, &HashSet::new());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(dir);
     }

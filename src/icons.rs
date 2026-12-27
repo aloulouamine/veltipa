@@ -110,6 +110,22 @@ pub fn trash(p: &Painter, c: Pos2, color: Color32) {
     }
 }
 
+/// Crayon (modifier un texte épinglé).
+pub fn pencil(p: &Painter, c: Pos2, color: Color32) {
+    let at = |x: f32, y: f32| pos2(c.x + x, c.y + y);
+    p.add(Shape::closed_line(
+        vec![
+            at(-6.0, 6.0),
+            at(-5.0, 2.0),
+            at(3.0, -6.0),
+            at(6.0, -3.0),
+            at(-2.0, 5.0),
+        ],
+        s(color),
+    ));
+    p.line_segment([at(1.0, -4.0), at(4.0, -1.0)], s(color));
+}
+
 /// Cadenas (mots de passe enregistrés, affichés masqués).
 pub fn lock(p: &Painter, c: Pos2, color: Color32) {
     let body = Rect::from_center_size(pos2(c.x, c.y + 2.5), vec2(12.0, 9.0));
