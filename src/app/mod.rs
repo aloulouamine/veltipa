@@ -312,13 +312,19 @@ impl CopyApp {
             }
             return;
         }
-        let now_sensitive = {
+        let result = {
             let mut h = self.history.lock_safe();
             let Some(current) = h.items().get(index).map(|it| it.sensitive) else {
                 return;
             };
-            h.set_sensitive(index, !current);
-            !current
+            h.try_set_sensitive(index, !current).map(|_| !current)
+        };
+        let now_sensitive = match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.notify_error(t!("tabs.save_failed", error = error));
+                return;
+            }
         };
         if now_sensitive {
             self.notify(t!("toast.marked_password"));

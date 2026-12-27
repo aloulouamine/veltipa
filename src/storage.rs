@@ -30,7 +30,7 @@ pub type KeyProvider = Box<dyn FnMut() -> Result<Key, String> + Send>;
 
 enum Cmd {
     Upsert(Item),
-    Replace(Item, Item),
+    Replace(Item, Item, Sender<Result<(), String>>),
     Delete(Item),
     Clear,
     Tabs(Option<TabEdit>, Sender<Result<Vec<Tab>, String>>),
@@ -130,8 +130,12 @@ impl Store {
     }
 
     /// Same content, stored differently (marked or unmarked): its image files are kept.
-    pub fn replace(&self, old: &Item, new: &Item) {
-        self.send(Cmd::Replace(old.clone(), new.clone()));
+    pub fn replace(&self, old: &Item, new: &Item) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send(Cmd::Replace(old.clone(), new.clone(), tx))
+            .map_err(|e| e.to_string())?;
+        rx.recv().map_err(|e| e.to_string())?
     }
 
     pub fn delete(&self, item: &Item) {
@@ -217,10 +221,10 @@ fn worker(
     for cmd in rx.iter() {
         let result = match cmd {
             Cmd::Upsert(item) => rt.block_on(db.upsert(&item)),
-            Cmd::Replace(old, new) => rt.block_on(async {
-                db.delete(&old).await?;
-                db.upsert(&new).await
-            }),
+            Cmd::Replace(old, new, ack) => {
+                let _ = ack.send(rt.block_on(db.upsert_replacing(&new, Some(&old))));
+                Ok(())
+            }
             Cmd::Delete(item) => {
                 let r = rt.block_on(db.delete(&item));
                 if r.is_ok() && item.kind == ItemKind::Image {
@@ -737,6 +741,14 @@ impl Db {
     }
 
     async fn upsert(&mut self, item: &Item) -> Result<(), String> {
+        self.upsert_replacing(item, None).await
+    }
+
+    async fn upsert_replacing(&mut self, item: &Item, old: Option<&Item>) -> Result<(), String> {
+        // Resolve the key before touching the old row, including when unmarking.
+        if old.is_some_and(|old| old.sensitive) {
+            self.cipher()?;
+        }
         // Préparer la ligne : chiffrée pour un mot de passe, en clair sinon.
         let (stored, fingerprint) = if item.sensitive {
             let c = self
@@ -750,6 +762,9 @@ impl Db {
         // Supprimer puis réinsérer : l'élément prend un nouvel id, donc remonte en tête.
         self.exec("BEGIN").await?;
         let result = async {
+            if let Some(old) = old {
+                self.delete(old).await?;
+            }
             match &fingerprint {
                 Some(fp) => {
                     self.conn
@@ -845,6 +860,34 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_key_keeps_history_marking_unchanged_on_disk_and_in_memory() {
+        let dir = temp_dir("refused-mark");
+        let path = dir.join("h.db");
+        let plain = Item::text("important ordinary text", 1, false);
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            None,
+            Box::new(|| Err("test refusal".into())),
+        )
+        .unwrap();
+        store.upsert(&plain);
+        let mut h = crate::history::History::with_store(store.clone(), vec![plain.clone()]);
+        assert!(
+            !h.set_sensitive(0, true),
+            "failed encryption must not mark the item"
+        );
+        assert!(!h.items()[0].sensitive);
+        store.close(Duration::from_secs(5));
+        let (store, items) = Store::open(path, None, None, keys([7; 32])).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, plain.text);
+        assert!(!items[0].sensitive);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn pinned_tabs_persist_in_insertion_order_and_do_not_change_history() {

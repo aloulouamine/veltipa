@@ -510,6 +510,28 @@ mod tests {
     }
 
     #[test]
+    fn refused_history_mark_shows_error_instead_of_success() {
+        let dir = std::env::temp_dir().join(format!("veltipa-ui-refused-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) = crate::storage::Store::open(
+            dir.join("h.db"),
+            None,
+            None,
+            Box::new(|| Err("test refusal".into())),
+        )
+        .unwrap();
+        let item = Item::text("ordinary text", 1, false);
+        store.upsert(&item);
+        let mut app = app();
+        app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+        app.toggle_sensitive(0);
+        assert!(!app.history.lock_safe().items()[0].sensitive);
+        assert!(app.toast.as_ref().unwrap().message.contains("test refusal"));
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn enter_submits_tab_names_and_invalid_names_keep_focus() {
         let dir = std::env::temp_dir().join(format!("veltipa-name-enter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

@@ -128,6 +128,7 @@ En arabe, toute l'interface passe de droite à gauche. Un texte arabe copié s'a
 - **Détection des mots de passe d'extensions** (Dashlane, 1Password, Bitwarden…, qui copient sans marqueur) : un texte sans espace de 8 à 128 caractères mêlant majuscules, minuscules et chiffres est traité comme un mot de passe. Les éléments déjà enregistrés sont rattrapés au lancement.
 - **Chiffrement** : si vous choisissez de garder les mots de passe, ils sont chiffrés en AES-256-GCM, affichés masqués (••••) et exclus de la recherche. Images et vignettes sont chiffrées avec une sous-clé de la même clé, liée à leur nom. La clé de 256 bits vit dans le **trousseau macOS** (service `com.amine.copyq-rs`) ; doublons et suppressions passent par une empreinte HMAC-SHA256.
 - **Jamais en clair** : si le trousseau est inaccessible, un mot de passe reste en mémoire et une image n'est pas gardée. Les données en clair des anciennes versions sont chiffrées au lancement.
+- Marquer après coup un élément de l'historique exige la clé avant de remplacer sa ligne. Si le trousseau refuse l'accès, l'élément reste inchangé et un message signale l'échec.
 
 ## Où sont mes données ?
 

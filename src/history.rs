@@ -427,19 +427,29 @@ impl History {
     /// Marque (ou démarque) un élément comme mot de passe : il est alors chiffré
     /// en base, masqué à l'écran et exclu de la recherche.
     pub fn set_sensitive(&mut self, index: usize, sensitive: bool) -> bool {
+        self.try_set_sensitive(index, sensitive)
+            .unwrap_or_else(|e| {
+                log::error!("marquage non enregistré : {e}");
+                false
+            })
+    }
+
+    pub fn try_set_sensitive(&mut self, index: usize, sensitive: bool) -> Result<bool, String> {
         let Some(old) = self.items.get(index).cloned() else {
-            return false;
+            return Ok(false);
         };
         if old.sensitive == sensitive {
-            return false;
+            return Ok(false);
         }
-        self.items[index].sensitive = sensitive;
-        self.items[index].cache = ItemCache::default();
+        let mut new = old.clone();
+        new.sensitive = sensitive;
+        new.cache = ItemCache::default();
         if let Some(store) = &self.store {
-            store.replace(&old, &self.items[index]);
+            store.replace(&old, &new)?;
         }
+        self.items[index] = new;
         self.version += 1;
-        true
+        Ok(true)
     }
 
     /// Applique la détection aux éléments déjà enregistrés (ex. un mot de passe
