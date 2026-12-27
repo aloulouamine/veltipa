@@ -46,7 +46,15 @@ L'application s'appelle désormais **Veltipa**. Quittez l'ancienne application C
 
 **[⬇ Télécharger la dernière version (.dmg)](https://github.com/aloulouamine/veltipa/releases/latest)** — macOS 13 Ventura ou plus récent, Mac Apple Silicon et Intel.
 
-1. Ouvrez le `.dmg` et glissez **Veltipa** dans **Applications**.
+Ou avec [Homebrew](https://brew.sh/fr/) :
+
+```bash
+brew install --cask aloulouamine/tap/veltipa
+```
+
+Pour mettre à jour ensuite : `brew upgrade --cask veltipa`.
+
+1. Avec le `.dmg`, ouvrez-le et glissez **Veltipa** dans **Applications**. Homebrew s'en charge pour vous.
 2. Lancez l'app. Tant que les versions ne sont pas notarisées par Apple, macOS bloque le premier lancement : ouvrez **Réglages Système → Confidentialité et sécurité** et cliquez sur **Ouvrir quand même**.
 3. Autorisez Veltipa dans **Réglages Système → Confidentialité et sécurité → Accessibilité** pour le collage direct. Sans cette autorisation, l'élément est copié et il reste à faire ⌘V.
 
