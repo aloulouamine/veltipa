@@ -272,6 +272,16 @@ impl CopyApp {
         };
         egui::Modal::new(egui::Id::unique("tab-editor")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 64.0).clamp(200.0, 420.0));
+            // Champs, cases et boutons ont la couleur du fond de la fenêtre : sans contour,
+            // ils seraient invisibles.
+            let widgets = &mut ui.visuals_mut().widgets;
+            for w in [
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+            ] {
+                w.bg_stroke = egui::Stroke::new(1.0_f32, p.text_muted);
+            }
             ui.with_layout(widgets::column(), |ui| {
                 ui.label(wt(title, 18.0, p.text));
                 ui.add_space(8.0);
@@ -793,6 +803,92 @@ mod tests {
             let (title_at, error_at) = (at(title), at(&error));
             assert!(title_at.is_some(), "{title}: {painted:?}");
             assert_eq!(error_at, Some(painted.len() - 1), "{title}: {painted:?}");
+        }
+    }
+
+    /// WCAG 2.1, critère 1.4.11 : le contour d'un contrôle a un contraste d'au moins 3:1.
+    #[test]
+    fn dialog_fields_checkbox_and_buttons_have_a_visible_outline() {
+        let luminance = |c: egui::Color32| {
+            let c = egui::Rgba::from(c);
+            0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+        };
+        let contrast = |a, b| {
+            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+            f32::max(a / b, b / a)
+        };
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            for text_dialog in [false, true] {
+                let mut app = app();
+                app.tab_dialog = Some(if text_dialog {
+                    Dialog::Text {
+                        id: None,
+                        item: Item::text("typed", 1, false),
+                        detect: false,
+                    }
+                } else {
+                    Dialog::Name {
+                        id: None,
+                        text: "typed".into(),
+                    }
+                });
+                let ctx = egui::Context::default();
+                theme::install(&ctx, i18n::Lang::En);
+                ctx.set_theme(theme);
+                let mut outlines = Vec::new();
+                let mut texts = Vec::new();
+                for _ in 0..4 {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(480.0, 600.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let p = theme::palette_ctx(ui.ctx());
+                            app.tab_dialog_ui(ui.ctx(), &p);
+                        },
+                    );
+                    output.textures_delta.clear();
+                    let dialog_fill = ctx.global_style().visuals.window_fill;
+                    outlines.clear();
+                    texts.clear();
+                    for s in &output.shapes {
+                        match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.stroke.width >= 1.0
+                                    && s.clip_rect.contains_rect(r.rect)
+                                    && contrast(r.stroke.color, dialog_fill) >= 3.0 =>
+                            {
+                                outlines.push(r.rect)
+                            }
+                            egui::Shape::Text(t) => texts.push((
+                                t.galley.text().to_string(),
+                                t.galley.rect.translate(t.pos.to_vec2()),
+                            )),
+                            _ => {}
+                        }
+                    }
+                }
+                let at = |wanted: &str| texts.iter().find(|(t, _)| t == wanted).unwrap().1;
+                for label in ["typed", t!("tabs.save"), t!("footer.cancel")] {
+                    assert!(
+                        outlines.iter().any(|r| r.contains(at(label).center())),
+                        "{theme:?}, {label}: {outlines:?}"
+                    );
+                }
+                if text_dialog {
+                    let label = at(t!("row.password"));
+                    assert!(
+                        outlines.iter().any(|r| r.width() < 24.0
+                            && r.right() <= label.left()
+                            && r.y_range().contains(label.center().y)),
+                        "{theme:?}, checkbox: {outlines:?}"
+                    );
+                }
+            }
         }
     }
 
