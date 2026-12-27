@@ -410,15 +410,20 @@ impl CopyApp {
                         if focus {
                             edit.request_focus();
                         }
+                        let enter =
+                            edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui
                             .add_enabled(
                                 !name.trim().is_empty(),
                                 egui::Button::new(wt(t!("tabs.add"), 13.0, p.text)),
                             )
                             .clicked()
-                            && self.edit_tab(TabEdit::Add(name.trim().into()))
+                            || enter
                         {
-                            name.clear();
+                            if self.edit_tab(TabEdit::Add(name.trim().into())) {
+                                name.clear();
+                            }
+                            edit.request_focus();
                         }
                     }
                     Dialog::Delete(id) => {
@@ -649,6 +654,19 @@ mod tests {
         assert!(
             matches!(&app.tab_dialog, Some(Dialog::Text { item, .. }) if item.text.contains('\n'))
         );
+        app.open_dialog(Dialog::Pin {
+            item: Item::text("copy", 1, false),
+            name: String::new(),
+        });
+        for _ in 0..3 {
+            frame(&mut app, vec![]);
+        }
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        frame(&mut app, vec![egui::Event::Text("Pin destination".into())]);
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_eq!(app.history.lock_safe().tabs.len(), 2);
+        assert_eq!(app.history.lock_safe().tabs[1].name, "Pin destination");
         store.close(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
     }
