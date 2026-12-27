@@ -170,7 +170,7 @@ Chaque `git push` lance sur un Mac GitHub (macOS 15) : formatage et Clippy, test
 
 Les dépendances Rust sont figées dans `Cargo.lock` ; les commandes CI utilisent `--locked`. Un [audit de sécurité](docs/dependencies-security.md) bloque les vulnérabilités connues à chaque changement de dépendances et chaque semaine.
 
-**Publier une version** : mettre à jour `version` dans `Cargo.toml` et la racine de `Cargo.lock` (avec `cargo check`), puis lancer **Actions → Release → Run workflow** en cochant *publier* (ou pousser un tag `vX.Y.Z`). Le workflow `release.yml` compile un binaire universel, construit `Veltipa-X.Y.Z.dmg`, le vérifie et publie la release. Avec les secrets `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` et `APPLE_APP_PASSWORD`, l'app est signée Developer ID et notarisée.
+**Publier une version** : mettre à jour `version` dans `Cargo.toml` et la racine de `Cargo.lock` (avec `cargo check`), puis lancer **Actions → Release → Run workflow** en cochant *publier* (ou pousser un tag `vX.Y.Z`). Le workflow `release.yml` compile un binaire universel, construit `Veltipa-X.Y.Z.dmg`, le vérifie et publie la release. Avec les secrets `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` et `APPLE_APP_PASSWORD`, l'app est signée Developer ID et notarisée. Après publication, il déclenche aussi la mise à jour de `aloulouamine/homebrew-tap` grâce au secret `HOMEBREW_TAP_TOKEN` (jeton fin limité à ce dépôt, avec les Actions en lecture et écriture). Sans ce secret ou si la notification échoue, la vérification quotidienne du tap prend le relais.
 
 Les images de ce README sont composées à partir de ces captures : `python3 ci/readme_shots.py <shots> docs/screenshots` (la CI les dépose aussi dans `shots/readme/`).
 

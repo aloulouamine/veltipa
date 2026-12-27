@@ -11,6 +11,7 @@ name: Release
 # secrets MACOS_CERT_P12 (certificat .p12 en base64), MACOS_CERT_PASSWORD,
 # APPLE_ID, APPLE_TEAM_ID et APPLE_APP_PASSWORD (mot de passe d'app).
 # Sans eux, l'app est signée ad hoc.
+# Notification Homebrew, facultative : définir le secret HOMEBREW_TAP_TOKEN.
 
 on:
   push:
@@ -185,3 +186,17 @@ jobs:
           gh release create "${{ steps.v.outputs.tag }}" "dist/$DMG" "dist/$DMG.sha256" \
             --target "$GITHUB_SHA" --title "Veltipa ${{ steps.v.outputs.version }}" \
             --notes-file notes.md --generate-notes
+
+      - name: Notifier Homebrew
+        if: steps.v.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::Homebrew sera mis à jour par sa vérification quotidienne (secret HOMEBREW_TAP_TOKEN absent)."
+            exit 0
+          fi
+          if ! gh workflow run update-veltipa.yml -R aloulouamine/homebrew-tap --ref main; then
+            echo "::warning::La notification a échoué ; Homebrew sera mis à jour par sa vérification quotidienne."
+          fi
+          exit 0
