@@ -246,16 +246,26 @@ fn worker(
         }
         Err(e) => log::warn!("détection des données chiffrées impossible : {e}"),
     }
+    let legacy_images_unmigrated;
     match rt.block_on(db.load_initial(&db_path, legacy_json.as_deref())) {
         Ok(items) => {
             if ready.send(Ok(items)).is_err() {
                 log::warn!("ouverture de la base abandonnée : images de la session conservées");
                 return;
             }
+            legacy_images_unmigrated = legacy_json.as_ref().is_some_and(|json| json.exists());
+            if legacy_images_unmigrated {
+                log::warn!(
+                    "images conservées : {} n'a pas été entièrement importé",
+                    legacy_json.as_ref().unwrap().display()
+                );
+            }
             // Before the watcher starts writing files, recover deferred cleanup
             // and interrupted pin copies. Each folder has independent ownership.
-            if let Some(dir) = &images_dir {
-                rt.block_on(db.sweep_images(dir, &["items"]));
+            if !legacy_images_unmigrated {
+                if let Some(dir) = &images_dir {
+                    rt.block_on(db.sweep_images(dir, &["items"]));
+                }
             }
             drop(ready);
         }
@@ -285,7 +295,7 @@ fn worker(
             }
             Cmd::Delete(item) => {
                 let r = rt.block_on(db.delete(&item)).map(|_| ());
-                if r.is_ok() && item.kind == ItemKind::Image {
+                if r.is_ok() && item.kind == ItemKind::Image && !legacy_images_unmigrated {
                     if let Some(dir) = &images_dir {
                         rt.block_on(db.release_images(dir, [item.text]));
                     }
@@ -294,7 +304,7 @@ fn worker(
             }
             Cmd::Clear => {
                 let r = rt.block_on(db.exec("DELETE FROM items"));
-                if r.is_ok() {
+                if r.is_ok() && !legacy_images_unmigrated {
                     if let Some(dir) = &images_dir {
                         rt.block_on(db.sweep_images(dir, &["items"]));
                     }
@@ -342,8 +352,10 @@ fn worker(
                 Ok(())
             }
             Cmd::CleanupImage(hash) => {
-                if let Some(dir) = &images_dir {
-                    rt.block_on(db.release_images(dir, [hash]));
+                if !legacy_images_unmigrated {
+                    if let Some(dir) = &images_dir {
+                        rt.block_on(db.release_images(dir, [hash]));
+                    }
                 }
                 Ok(())
             }
@@ -1015,27 +1027,32 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
-    /// Importe l'ancien fichier JSON (du plus ancien au plus récent), puis le renomme.
+    /// Importe l'ancien fichier JSON (du plus ancien au plus récent), puis le renomme
+    /// seulement quand chaque élément a été enregistré.
     async fn migrate_json(&mut self, json: &Path) -> Result<usize, String> {
         let Some(mut legacy) = crate::history::read_legacy_json(json) else {
             return Ok(0);
         };
         legacy.reverse();
+        let mut imported = 0;
         for item in &legacy {
-            if let Err(e) = self.upsert(item).await {
-                log::warn!("élément non importé : {e}");
+            match self.upsert(item).await {
+                Ok(()) => imported += 1,
+                Err(e) => log::warn!("élément non importé : {e}"),
             }
         }
-        let done = json.with_extension("json.migrated");
-        if let Err(e) = std::fs::rename(json, &done) {
-            log::warn!("migration faite mais {} non renommé : {e}", json.display());
+        if imported == legacy.len() {
+            let done = json.with_extension("json.migrated");
+            if let Err(e) = std::fs::rename(json, &done) {
+                log::warn!("migration faite mais {} non renommé : {e}", json.display());
+            }
         }
         log::info!(
-            "{} éléments importés depuis {}",
+            "{imported}/{} éléments importés depuis {}",
             legacy.len(),
             json.display()
         );
-        Ok(legacy.len())
+        Ok(imported)
     }
 }
 
@@ -2293,6 +2310,80 @@ mod tests {
         let (store, items) = Store::open(db, None, Some(images), keys(k)).unwrap();
         store.close(Duration::from_secs(5));
         assert_eq!(items, vec![files]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_legacy_json_keeps_history_images() {
+        let dir = temp_dir("corrupt-legacy-json");
+        let json = dir.join("history.json");
+        let images = dir.join("images");
+        let image = crate::media::full_path(&images, "legacy-only");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(&image, b"encrypted legacy image").unwrap();
+        std::fs::write(&json, b"{not valid json").unwrap();
+
+        let (store, items) = Store::open(
+            dir.join("h.db"),
+            Some(json.clone()),
+            Some(images),
+            keys([4; 32]),
+        )
+        .unwrap();
+        store.tabs(None).unwrap(); // barrier: startup cleanup has been considered
+        assert!(items.is_empty());
+        assert!(
+            json.exists(),
+            "an unreadable migration must remain retryable"
+        );
+        assert!(
+            image.exists(),
+            "unknown legacy references must prevent image cleanup"
+        );
+
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_legacy_item_import_keeps_json_and_images() {
+        let dir = temp_dir("partial-legacy-json");
+        let json = dir.join("history.json");
+        let images = dir.join("images");
+        let image = crate::media::full_path(&images, "protected-image");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(&image, b"encrypted legacy image").unwrap();
+        std::fs::write(
+            &json,
+            r#"{"version":1,"items":[
+                {"text":"ordinary","copied_at":20},
+                {"text":"protected-image","copied_at":10,"sensitive":true,"kind":"image"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let (store, items) = Store::open(
+            dir.join("h.db"),
+            Some(json.clone()),
+            Some(images),
+            Box::new(|| Err("key refused".into())),
+        )
+        .unwrap();
+        store.tabs(None).unwrap(); // barrier: startup cleanup has been considered
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ordinary"]
+        );
+        assert!(json.exists(), "a partial migration must be retried");
+        assert!(
+            image.exists(),
+            "the failed item's image reference must remain protected"
+        );
+
+        store.close(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
     }
 
