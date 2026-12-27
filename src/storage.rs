@@ -1,15 +1,17 @@
-//! Persistance de l'historique dans une base Turso (réécriture de SQLite en Rust,
-//! fichier compatible SQLite).
+//! Persistance de l'historique et des onglets épinglés dans une base Turso
+//! (réécriture de SQLite en Rust, fichier compatible SQLite).
 //!
 //! Toute la base vit dans un thread dédié : l'interface et la surveillance du
-//! presse-papiers lui envoient des commandes par canal et ne sont jamais bloquées
-//! par une écriture disque. Tout accès SQL est confiné à ce module, ce qui permet
-//! de changer de moteur (rusqlite…) sans toucher au reste.
+//! presse-papiers lui envoient des commandes par canal. Celles de l'historique ne
+//! bloquent jamais l'appelant ; celles des onglets (`Store::tabs`) attendent la réponse
+//! de la base. Tout accès SQL est confiné à ce module, ce qui permet de changer de
+//! moteur (rusqlite…) sans toucher au reste.
 //!
 //! Les mots de passe (`Item::sensitive`) sont chiffrés avant d'être écrits
 //! (voir `crypto`) avec une clé obtenue *à la demande* auprès d'un fournisseur
 //! (le trousseau macOS en production). Sans clé, un mot de passe n'est jamais
-//! écrit en clair : il reste en mémoire seulement.
+//! écrit en clair : celui de l'historique reste en mémoire seulement, l'épinglage
+//! échoue avec une erreur.
 
 use crate::crypto::{self, Cipher, Key};
 use crate::history::{Item, ItemKind};
@@ -60,7 +62,7 @@ pub enum TabEdit {
     DeleteItem(i64),
 }
 
-/// Poignée vers le thread de la base. Clonable, envoi non bloquant.
+/// Poignée vers le thread de la base. Clonable, envoi non bloquant sauf `tabs`.
 #[derive(Clone)]
 pub struct Store {
     tx: Sender<Cmd>,

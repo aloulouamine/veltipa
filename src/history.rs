@@ -525,7 +525,7 @@ impl History {
             .collect()
     }
 
-    /// Vrai si l'image (par empreinte) est encore dans l'historique.
+    /// Vrai si l'image (par empreinte) est encore dans l'historique ou un onglet épinglé.
     pub fn has_image(&self, hash: &str) -> bool {
         self.items
             .iter()

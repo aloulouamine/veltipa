@@ -2,6 +2,7 @@
 //!
 //! - `row` : calcul et dessin des lignes de la liste ;
 //! - `settings_panel` : panneau « Réglages » (onglets Général et Limites) ;
+//! - `tabs` : onglets épinglés et leurs dialogues ;
 //! - `widgets` : petits composants réutilisables.
 
 mod row;
@@ -197,7 +198,7 @@ impl CopyApp {
         rows
     }
 
-    /// Remet l'élément dans le presse-papiers et le remonte en tête.
+    /// Remet l'élément dans le presse-papiers et, dans l'historique, le remonte en tête.
     fn copy_item(&mut self, ctx: &egui::Context, index: usize) {
         let item = {
             let h = self.history.lock_safe();
@@ -259,7 +260,7 @@ impl CopyApp {
         self.prune_thumbs();
     }
 
-    /// Libère les textures des vignettes dont l'image n'est plus dans l'historique.
+    /// Libère les textures des vignettes dont l'image n'est ni dans l'historique ni épinglée.
     fn prune_thumbs(&mut self) {
         if self.thumbs.is_empty() {
             return;
@@ -400,7 +401,8 @@ impl CopyApp {
 }
 
 /// Actions demandées pendant l'image (clavier ou souris), exécutées à la fin,
-/// une fois l'affichage terminé. Priorité : supprimer, puis marquer, puis copier.
+/// une fois l'affichage terminé. Priorité : supprimer, marquer, copier,
+/// épingler, puis modifier.
 #[derive(Default)]
 struct Pending {
     copy: Option<usize>,
@@ -515,7 +517,7 @@ impl CopyApp {
         }
     }
 
-    /// En-tête : zone déplaçable + barre de recherche.
+    /// En-tête : zone déplaçable, barre d'onglets et barre de recherche.
     fn header_ui(
         &mut self,
         root: &mut Ui,

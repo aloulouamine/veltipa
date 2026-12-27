@@ -122,7 +122,7 @@ En arabe, toute l'interface passe de droite à gauche. Un texte arabe copié s'a
 
 | Quoi | Où |
 | --- | --- |
-| Historique (base [Turso](https://github.com/tursodatabase/turso)) | `~/Library/Application Support/com.amine.copyq-rs/history.db` |
+| Historique et onglets épinglés (base [Turso](https://github.com/tursodatabase/turso)) | `~/Library/Application Support/com.amine.copyq-rs/history.db` |
 | Images chiffrées (`.png.enc`) | `~/Library/Application Support/com.amine.copyq-rs/images/` |
 | Réglages | `~/Library/Application Support/com.amine.copyq-rs/settings.json` |
 | Journal | `~/Library/Logs/veltipa/veltipa.log` |

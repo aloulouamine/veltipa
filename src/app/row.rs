@@ -453,7 +453,7 @@ pub(super) fn build_row(i: usize, it: &history::Item) -> Row {
     row
 }
 
-/// Empreintes des images encore présentes dans l'historique.
+/// Empreintes des images encore présentes dans l'historique ou un onglet épinglé.
 pub(super) fn image_hashes(history: &History) -> HashSet<&str> {
     history
         .items()
