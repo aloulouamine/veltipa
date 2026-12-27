@@ -490,6 +490,34 @@ mod tests {
     }
 
     #[test]
+    fn command_backspace_preserves_pins_while_searching() {
+        for (tab, query, deletes) in [
+            (Some(1), "searchable", false),
+            (Some(1), "", true),
+            (None, "searchable", true),
+        ] {
+            let mut app = app();
+            app.selected_tab = tab;
+            app.query = query.into();
+            let rows = app.rows();
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                        key(egui::Key::Backspace, egui::Modifiers::COMMAND),
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    assert_eq!(app.handle_keys(ui.ctx(), &rows).delete.is_some(), deletes);
+                },
+            );
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn many_long_tabs_scroll_selected_into_view_in_both_directions() {
         for rtl in [false, true] {
             let mut app = app();

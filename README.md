@@ -84,7 +84,7 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 | **← / →** | Changer d'onglet, même pendant une recherche (sans boucler ; sens inversé en arabe) |
 | **⌥← / ⌥→**, **⌘← / ⌘→** | Déplacer le curseur dans la recherche |
 | **Entrée** ou clic | Coller l'élément dans l'app d'origine |
-| **⌘⌫** | Supprimer l'élément sélectionné |
+| **⌘⌫** | Supprimer l'élément sélectionné ; dans un onglet épinglé, une recherche non vide est seulement effacée |
 | **⌘L** | Marquer ou démarquer un élément comme mot de passe (dans un onglet épinglé, seul un texte peut être marqué) |
 | **Échap** | Vider la recherche, puis masquer la fenêtre |
 

@@ -511,7 +511,8 @@ impl CopyApp {
         let current = rows.get(self.selected).map(|r| r.index);
         Pending {
             copy: current.filter(|_| enter),
-            delete: current.filter(|_| delete),
+            delete: current
+                .filter(|_| delete && (self.selected_tab.is_none() || self.query.is_empty())),
             toggle: current.filter(|_| mark),
             ..Default::default()
         }
