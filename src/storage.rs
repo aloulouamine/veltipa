@@ -210,6 +210,12 @@ fn worker(
     }
     match rt.block_on(db.load_initial(&db_path, legacy_json.as_deref())) {
         Ok(items) => {
+            // Before the watcher starts writing files, recover deferred cleanup
+            // and interrupted pin copies. Each folder has independent ownership.
+            if let Some(dir) = &images_dir {
+                rt.block_on(db.sweep_images(dir, &["items"]));
+                rt.block_on(db.sweep_images(&crate::media::pinned_dir(dir), &["pinned_items"]));
+            }
             let _ = ready.send(Ok(items));
         }
         Err(e) => {
@@ -893,6 +899,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_recovers_deferred_image_cleanup_only_with_readable_references() {
+        let dir = temp_dir("deferred-cleanup");
+        let path = dir.join("h.db");
+        let images = dir.join("images");
+        let k = [6; 32];
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
+        let save = |shade, sensitive| {
+            let saved =
+                crate::media::save_rgba(&images, 4, 4, vec![shade; 64], &Cipher::new(&k)).unwrap();
+            Item {
+                text: saved.hash,
+                kind: ItemKind::Image,
+                sensitive,
+                ..Default::default()
+            }
+        };
+        let protected = save(1, true);
+        let deleted = save(2, false);
+        store.upsert(&protected);
+        store.upsert(&deleted);
+        let tab = store.tabs(Some(TabEdit::Add("Protected".into()))).unwrap()[0].id;
+        store
+            .tabs(Some(TabEdit::Pin(tab, protected.clone())))
+            .unwrap();
+        store.close(Duration::from_secs(5));
+        let pinned = crate::media::pinned_dir(&images);
+        let orphan = crate::media::full_path(&pinned, "interrupted-copy");
+        std::fs::write(&orphan, b"encrypted partial copy").unwrap();
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            Some(images.clone()),
+            Box::new(|| Err("refused".into())),
+        )
+        .unwrap();
+        store.delete(&deleted);
+        store.close(Duration::from_secs(5));
+        let deleted_file = crate::media::full_path(&images, &deleted.text);
+        assert!(deleted_file.exists());
+        assert!(orphan.exists(), "unreadable pins prevent sweeping");
+        let (store, _) =
+            Store::open(path.clone(), None, Some(images.clone()), keys([5; 32])).unwrap();
+        assert!(
+            deleted_file.exists(),
+            "wrong key also preserves every unknown reference"
+        );
+        assert!(orphan.exists());
+        store.close(Duration::from_secs(5));
+        let (store, _) = Store::open(path, None, Some(images.clone()), keys(k)).unwrap();
+        assert!(
+            !deleted_file.exists(),
+            "startup catches up after key access returns"
+        );
+        assert!(!orphan.exists(), "interrupted pinned copies are swept too");
+        assert!(crate::media::full_path(&images, &protected.text).exists());
+        assert!(crate::media::full_path(&pinned, &protected.text).exists());
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn failed_image_copy_never_commits_a_pin() {
         let dir = temp_dir("failed-pin-copy");
         let images = dir.join("images");
@@ -1177,6 +1244,7 @@ mod tests {
         let dir = temp_dir("tabs-images");
         let images = dir.join("images");
         let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let saved =
             crate::media::save_rgba(&images, 4, 4, vec![255; 64], &Cipher::new(&k)).unwrap();
         let image = Item {
@@ -1184,7 +1252,6 @@ mod tests {
             kind: ItemKind::Image,
             ..Default::default()
         };
-        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let a = store.tabs(Some(TabEdit::Add("A".into()))).unwrap()[0].id;
         let b = store.tabs(Some(TabEdit::Add("B".into()))).unwrap()[1].id;
         let pending = Item {
@@ -1242,6 +1309,7 @@ mod tests {
         let dir = temp_dir("clear-images");
         let images = dir.join("images");
         let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let save = |shade: u8, sensitive: bool| {
             let saved =
                 crate::media::save_rgba(&images, 4, 4, vec![shade; 64], &Cipher::new(&k)).unwrap();
@@ -1278,7 +1346,6 @@ mod tests {
         save(5, false);
         std::fs::write(images.join("interrupted.png.tmp"), b"partial").unwrap();
 
-        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let tab = store.tabs(Some(TabEdit::Add("A".into()))).unwrap()[0].id;
         for image in [&plain, &secret_image, &pinned, &pinned_secret] {
             store.upsert(image);
@@ -1295,9 +1362,9 @@ mod tests {
         }
         store.close(Duration::from_secs(5));
 
-        let late = save(6, false);
         let no_key: KeyProvider = Box::new(|| Err("test: no key".into()));
         let (store, _) = Store::open(path, None, Some(images.clone()), no_key).unwrap();
+        let late = save(6, false);
         store.upsert(&late);
         store.clear();
         assert_eq!(store.tabs(None).unwrap()[0].locked, 1);
@@ -1317,6 +1384,7 @@ mod tests {
         let dir = temp_dir("mark-image");
         let images = dir.join("images");
         let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         let saved = crate::media::save_rgba(&images, 4, 4, vec![9; 64], &Cipher::new(&k)).unwrap();
         let image = Item {
             text: saved.hash.clone(),
@@ -1324,7 +1392,6 @@ mod tests {
             ..Default::default()
         };
         let full = crate::media::full_path(&images, &saved.hash);
-        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
         store.upsert(&image);
         let mut items = vec![image];
         for sensitive in [true, false, true] {
