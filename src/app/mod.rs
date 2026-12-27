@@ -21,7 +21,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Frame, Margin, RichText, Sense
 use row::{build_row, image_hashes, load_thumbnail, row_ui, Row, RowAction};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use widgets::{empty_state, ghost_button, hstack, hwrap, kbd, toggle, trailing, wt};
 
@@ -35,6 +35,9 @@ struct Toast {
     duration: Duration,
     error: bool,
 }
+
+/// Mots de passe gardés (ou supprimés), et nombre d'éléments concernés.
+type Reclassified = (bool, Result<usize, String>);
 
 type QueryRows = (Option<i64>, u64, String, Arc<Vec<Row>>);
 
@@ -65,6 +68,8 @@ pub struct CopyApp {
     toast: Option<Toast>,
     /// Avertissement déjà affiché : un ancien texte en clair peut rester dans la base.
     clear_text_warned: bool,
+    /// Résultat attendu du rattrapage lancé au démarrage.
+    startup_reclassify: Option<mpsc::Receiver<Reclassified>>,
     /// (onglet, version, requête) → lignes.
     cache: Option<QueryRows>,
     /// Lignes de tous les éléments (par onglet et version) : la recherche ne
@@ -154,6 +159,7 @@ impl CopyApp {
             last_expire: Instant::now(),
             toast,
             clear_text_warned: false,
+            startup_reclassify: None,
             cache: None,
             all_rows: None,
             tray,
@@ -163,7 +169,7 @@ impl CopyApp {
         app.apply_limits();
         // Mots de passe copiés avant la détection (ex. depuis Dashlane) : rattrapage.
         if app.settings.detect_passwords {
-            app.reclassify();
+            app.reclassify_in_background(&cc.egui_ctx);
         }
         app
     }
@@ -321,7 +327,18 @@ impl CopyApp {
         let now_sensitive =
             match History::set_sensitive_shared(&self.history, &item, !item.sensitive) {
                 Ok(true) => !item.sensitive,
-                Ok(false) => return,
+                Ok(false) => {
+                    let done = self.history.lock_safe().items().iter().any(|it| {
+                        it.kind == item.kind
+                            && it.text == item.text
+                            && it.sensitive != item.sensitive
+                    });
+                    if !done {
+                        self.notify_error(t!("toast.item_changed"));
+                        return;
+                    }
+                    !item.sensitive
+                }
                 Err(error) => {
                     self.notify_error(t!("tabs.save_failed", error = error));
                     return;
@@ -336,7 +353,26 @@ impl CopyApp {
 
     /// Applique la détection aux éléments déjà enregistrés.
     fn reclassify(&mut self) {
-        let n = match History::reclassify_shared(&self.history, self.settings.save_passwords) {
+        let keep = self.settings.save_passwords;
+        let result = History::reclassify_shared(&self.history, keep);
+        self.report_reclassified((keep, result));
+    }
+
+    /// Au démarrage, sans retarder la fenêtre si le trousseau demande une autorisation.
+    fn reclassify_in_background(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.startup_reclassify = Some(rx);
+        let history = self.history.clone();
+        let keep = self.settings.save_passwords;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((keep, History::reclassify_shared(&history, keep)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn report_reclassified(&mut self, (keep, result): Reclassified) {
+        let n = match result {
             Ok(n) => n,
             Err(error) => {
                 self.notify_error(t!("tabs.save_failed", error = error));
@@ -344,13 +380,13 @@ impl CopyApp {
             }
         };
         if n > 0 {
-            let what = if self.settings.save_passwords {
+            let what = if keep {
                 "chiffré(s) et masqué(s)"
             } else {
                 "supprimé(s)"
             };
             log::info!("{n} mot(s) de passe probable(s) déjà enregistré(s) : {what}");
-            self.notify(if self.settings.save_passwords {
+            self.notify(if keep {
                 t!("toast.probable_encrypted", n = n)
             } else {
                 t!("toast.probable_removed", n = n)
@@ -476,6 +512,14 @@ impl CopyApp {
                 }
             }
             self.prune_thumbs();
+        }
+        let reclassified = self
+            .startup_reclassify
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(reclassified) = reclassified {
+            self.startup_reclassify = None;
+            self.report_reclassified(reclassified);
         }
         let clear_text = self.history.lock_safe().clear_text_may_remain();
         if clear_text && !self.clear_text_warned {

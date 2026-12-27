@@ -502,6 +502,7 @@ mod tests {
             login_status: login_item::Status::Unavailable,
             toast: None,
             clear_text_warned: false,
+            startup_reclassify: None,
             cache: None,
             all_rows: None,
             tray: None,
@@ -574,6 +575,90 @@ mod tests {
             if marking {
                 assert!(app.history.lock_safe().items()[1].sensitive);
             }
+            store.close(Duration::from_secs(5));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn startup_detection_does_not_wait_for_the_keychain() {
+        let dir = std::env::temp_dir().join(format!("veltipa-ui-startup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (store, _) = crate::storage::Store::open(
+            dir.join("h.db"),
+            None,
+            None,
+            Box::new(move || {
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok([7; 32])
+            }),
+        )
+        .unwrap();
+        let item = Item::text("Xk9#mL2$pQ8!vR", 1, false);
+        store.upsert(&item);
+        let mut app = app();
+        app.settings.save_passwords = true;
+        app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+        let ctx = egui::Context::default();
+        app.reclassify_in_background(&ctx);
+        app.housekeeping(&ctx);
+        assert!(app.toast.is_none(), "the key request is still open");
+        assert!(!app.history.lock_safe().items()[0].sensitive);
+        release_tx.send(()).unwrap();
+        let start = Instant::now();
+        while app.toast.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no result shown");
+            std::thread::sleep(Duration::from_millis(5));
+            app.housekeeping(&ctx);
+        }
+        assert!(!app.toast.as_ref().unwrap().error);
+        assert!(app.history.lock_safe().items()[0].sensitive);
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mark_lost_while_waiting_for_the_key_is_reported() {
+        for recopied_as_secret in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "veltipa-ui-lost-mark-{recopied_as_secret}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (store, _) = crate::storage::Store::open(
+                dir.join("h.db"),
+                None,
+                None,
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok([7; 32])
+                }),
+            )
+            .unwrap();
+            let item = Item::text("ordinary", 1, false);
+            store.upsert(&item);
+            let mut app = app();
+            app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+            let h = app.history.clone();
+            let watcher = std::thread::spawn(move || {
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                h.lock_safe().remove(0);
+                h.lock_safe()
+                    .push_with("ordinary".into(), recopied_as_secret);
+                release_tx.send(()).unwrap();
+            });
+            app.toggle_sensitive(0);
+            watcher.join().unwrap();
+            assert_eq!(
+                app.history.lock_safe().items()[0].sensitive,
+                recopied_as_secret
+            );
+            let toast = app.toast.as_ref().expect("the outcome is always shown");
+            assert_eq!(toast.error, !recopied_as_secret);
             store.close(Duration::from_secs(5));
             let _ = std::fs::remove_dir_all(dir);
         }

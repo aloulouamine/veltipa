@@ -84,7 +84,8 @@ pub struct TextStats {
 pub struct ItemCache {
     search: OnceCell<String>,
     stats: OnceCell<TextStats>,
-    /// In-memory identity, preserved by snapshots, renewed by mutations.
+    /// In-memory identity, preserved by snapshots and image descriptions, renewed by
+    /// every other mutation.
     identity: Arc<()>,
 }
 
@@ -521,6 +522,7 @@ impl History {
         let mut h = history.lock_safe();
         let mut changed = 0;
         let mut outcome = Ok(());
+        let mut described = false;
         for ((old, new), result) in pairs.into_iter().zip(results) {
             if result.is_err() {
                 outcome = result;
@@ -532,6 +534,11 @@ impl History {
                 .iter_mut()
                 .find(|item| Arc::ptr_eq(&item.cache.identity, &old.cache.identity))
             {
+                // Une image décrite pendant l'attente a été réenregistrée sans la marque.
+                if item.meta != old.meta {
+                    described = true;
+                    continue;
+                }
                 *item = new;
                 changed += 1;
             }
@@ -539,7 +546,12 @@ impl History {
         if changed > 0 {
             h.version += 1;
         }
-        outcome.map(|()| changed)
+        drop(h);
+        outcome?;
+        if described {
+            changed += Self::mark_shared(history, sensitive, select)?;
+        }
+        Ok(changed)
     }
 
     /// Applique la détection aux éléments déjà enregistrés (ex. un mot de passe
@@ -643,7 +655,7 @@ impl History {
             return false;
         }
         item.meta = meta;
-        item.cache = ItemCache::default();
+        item.cache = item.cache.clone();
         if let Some(store) = &self.store {
             store.upsert(item);
         }
@@ -848,6 +860,56 @@ mod tests {
             store.close(Duration::from_secs(5));
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn image_described_while_its_mark_waits_for_the_key_is_still_marked() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("veltipa-mark-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("h.db");
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            None,
+            Box::new(move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok([7; 32])
+            }),
+        )
+        .unwrap();
+        let image = Item {
+            text: "image-hash".into(),
+            kind: ItemKind::Image,
+            meta: "8 × 4".into(),
+            ..Default::default()
+        };
+        store.upsert(&image);
+        let h = Arc::new(Mutex::new(History::with_store(
+            store.clone(),
+            vec![image.clone()],
+        )));
+        let marker_h = h.clone();
+        let marker =
+            std::thread::spawn(move || History::set_sensitive_shared(&marker_h, &image, true));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(h
+            .lock_safe()
+            .set_image_meta("image-hash", "8 × 4 · 120".into()));
+        release_tx.send(()).unwrap();
+        assert_eq!(marker.join().unwrap(), Ok(true));
+        let expected = (true, "8 × 4 · 120".to_string());
+        let state = |i: &Item| (i.sensitive, i.meta.clone());
+        assert_eq!(state(&h.lock_safe().items()[0]), expected);
+        store.close(Duration::from_secs(5));
+        let (store, saved) = Store::open(path, None, None, Box::new(|| Ok([7; 32]))).unwrap();
+        assert_eq!(saved.iter().map(state).collect::<Vec<_>>(), [expected]);
+        store.close(Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

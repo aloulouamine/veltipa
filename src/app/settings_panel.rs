@@ -490,6 +490,7 @@ mod tests {
             login_status: login_item::Status::Unavailable,
             toast: None,
             clear_text_warned: false,
+            startup_reclassify: None,
             cache: None,
             all_rows: None,
             tray: None,

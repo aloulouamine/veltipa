@@ -158,8 +158,8 @@ impl Store {
         self.send(Cmd::Upsert(item.clone()));
     }
 
-    /// Vrai après un nettoyage échoué : un ancien texte en clair peut subsister
-    /// dans les fichiers de la base jusqu'à la prochaine tentative réussie.
+    /// Vrai si un texte masqué peut subsister en clair dans les fichiers de la base :
+    /// nettoyage échoué, ou ligne en clair gardée faute de pouvoir la chiffrer.
     pub fn clear_text_may_remain(&self) -> bool {
         self.clear_text_may_remain.load(Ordering::Relaxed)
     }
@@ -372,6 +372,8 @@ struct Db {
     /// Copie en mémoire de la table `pending_scrub` : du texte en clair a été
     /// remplacé et la base n'a pas encore été reconstruite.
     scrub_pending: bool,
+    /// La ligne en clair d'un élément masqué a été gardée faute de pouvoir la chiffrer.
+    clear_row_kept: bool,
     clear_text_may_remain: Arc<AtomicBool>,
 }
 
@@ -414,6 +416,7 @@ impl Db {
             keys,
             cipher: None,
             scrub_pending: false,
+            clear_row_kept: false,
             clear_text_may_remain: Arc::default(),
         };
         db.add_column_if_missing("sensitive", "INTEGER NOT NULL DEFAULT 0")
@@ -472,7 +475,24 @@ impl Db {
         }
         self.scrub_pending = result.is_err();
         self.clear_text_may_remain
-            .store(result.is_err(), Ordering::Relaxed);
+            .store(result.is_err() || self.clear_row_kept, Ordering::Relaxed);
+    }
+
+    fn report_clear_row_kept(&mut self) {
+        self.clear_row_kept = true;
+        self.clear_text_may_remain.store(true, Ordering::Relaxed);
+    }
+
+    async fn has_clear_row(&self, item: &Item) -> Result<bool, String> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id FROM items WHERE text = ?1 AND kind = ?2 LIMIT 1",
+                [item.text.as_str(), item.kind.as_str()],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows.next().await.map_err(|e| e.to_string())?.is_some())
     }
 
     async fn exec(&self, sql: &str) -> Result<(), String> {
@@ -867,6 +887,8 @@ impl Db {
                             .await
                             .map_err(|e| e.to_string())?;
                         upgraded += 1;
+                    } else {
+                        self.report_clear_row_kept();
                     }
                 }
                 row.text
@@ -890,7 +912,11 @@ impl Db {
     }
 
     async fn upsert(&mut self, item: &Item) -> Result<(), String> {
-        self.upsert_replacing(item, None).await
+        let result = self.upsert_replacing(item, None).await;
+        if result.is_err() && item.sensitive && self.has_clear_row(item).await.unwrap_or(true) {
+            self.report_clear_row_kept();
+        }
+        result
     }
 
     async fn upsert_replacing(&mut self, item: &Item, old: Option<&Item>) -> Result<(), String> {
@@ -1406,6 +1432,40 @@ mod tests {
         assert_eq!(rebuilds(&path), before + 1);
         let bytes = file_bytes(&path);
         assert!(probable.iter().all(|text| !contains(&bytes, text)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn masked_items_whose_clear_row_stays_on_disk_are_reported() {
+        let refuse = || -> KeyProvider { Box::new(|| Err("refused".into())) };
+        let dir = temp_dir("kept-clear-row");
+        let path = dir.join("h.db");
+        let (store, _) = Store::open(path.clone(), None, None, refuse()).unwrap();
+        let ordinary = item("copied before", 1);
+        store.upsert(&ordinary);
+        let history = shared_history(&store, vec![ordinary.clone()]);
+        history.lock_safe().push_with("never stored".into(), true);
+        store.tabs(None).unwrap();
+        assert!(!store.clear_text_may_remain(), "nothing in clear on disk");
+        history.lock_safe().push_with("copied before".into(), true);
+        store.tabs(None).unwrap();
+        assert!(history.lock_safe().items()[0].sensitive);
+        assert!(store.clear_text_may_remain());
+        store.close(Duration::from_secs(5));
+
+        let (store, items) = Store::open(path.clone(), None, None, refuse()).unwrap();
+        assert_eq!(items, vec![ordinary], "the stored row is never deleted");
+        assert!(!store.clear_text_may_remain());
+        store.close(Duration::from_secs(5));
+
+        Raw::open(&path).exec("UPDATE items SET sensitive = 1");
+        let (store, items) = Store::open(path, None, None, refuse()).unwrap();
+        assert!(items[0].sensitive);
+        assert!(
+            store.clear_text_may_remain(),
+            "older clear password that cannot be encrypted"
+        );
+        store.close(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
     }
 
