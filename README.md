@@ -99,6 +99,8 @@ La recherche et les raccourcis de la liste s'appliquent uniquement à l'onglet s
 
 Les éléments épinglés **n'expirent jamais** et sont exclus des limites de taille et de nombre, de **Tout effacer** et de la suppression des mots de passe dans les réglages. Le compteur concerne l'onglet affiché ; **Tout effacer** n'est proposé que dans l'historique. Renommer ou supprimer un onglet se fait sous sa barre ; supprimer demande confirmation et efface ses éléments.
 
+Épingler une image copie son fichier chiffré et sa vignette dans `pinned-images/` avant d'enregistrer l'épingle. L'historique et les onglets nettoient chacun leur propre dossier ; la dernière désépingle supprime la copie épinglée. Un retour à la version 0.5.0 peut nettoyer `images/` sans toucher aux images épinglées.
+
 Les secrets épinglés restent chiffrés, masqués et exclus de la recherche. Si le chiffrement n'est pas disponible, l'enregistrement échoue avec un message explicite. Les éléments épinglés impossibles à déchiffrer sont conservés ; leur nombre est affiché dans l'onglet et dans la confirmation de suppression. Les flèches et les touches de validation/suppression restent dans l'éditeur ou les réglages lorsqu'ils sont ouverts.
 
 ## Réglages
@@ -136,7 +138,8 @@ En arabe, toute l'interface passe de droite à gauche. Un texte arabe copié s'a
 | Quoi | Où |
 | --- | --- |
 | Historique et onglets épinglés (base [Turso](https://github.com/tursodatabase/turso)) | `~/Library/Application Support/com.amine.copyq-rs/history.db` |
-| Images chiffrées (`.png.enc`) | `~/Library/Application Support/com.amine.copyq-rs/images/` |
+| Images chiffrées de l'historique (`.png.enc`) | `~/Library/Application Support/com.amine.copyq-rs/images/` |
+| Images et vignettes épinglées (chiffrées) | `~/Library/Application Support/com.amine.copyq-rs/pinned-images/` |
 | Réglages | `~/Library/Application Support/com.amine.copyq-rs/settings.json` |
 | Journal | `~/Library/Logs/veltipa/veltipa.log` |
 

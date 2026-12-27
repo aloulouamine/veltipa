@@ -373,7 +373,11 @@ pub fn spawn_watcher(history: Arc<Mutex<History>>, shared: Shared, ctx: egui::Co
 }
 
 /// Remet un élément dans le presse-papiers (texte, image ou fichiers).
-pub fn write_item(clipboard: &mut arboard::Clipboard, item: &Item) -> Result<(), String> {
+pub fn write_item(
+    clipboard: &mut arboard::Clipboard,
+    item: &Item,
+    pinned: bool,
+) -> Result<(), String> {
     match item.kind {
         ItemKind::Text => clipboard
             .set_text(item.text.clone())
@@ -383,12 +387,16 @@ pub fn write_item(clipboard: &mut arboard::Clipboard, item: &Item) -> Result<(),
                 log::warn!("recopie d'image impossible : {e}");
                 t!("error.keychain").to_string()
             })?;
-            let (w, h, rgba) =
-                media::load_rgba(&media::images_dir(), &item.text, Variant::Full, &cipher)
-                    .map_err(|e| {
-                        log::warn!("image illisible : {e}");
-                        t!("error.image_unreadable").to_string()
-                    })?;
+            let (w, h, rgba) = media::load_rgba(
+                &media::item_images_dir(pinned),
+                &item.text,
+                Variant::Full,
+                &cipher,
+            )
+            .map_err(|e| {
+                log::warn!("image illisible : {e}");
+                t!("error.image_unreadable").to_string()
+            })?;
             clipboard
                 .set_image(arboard::ImageData {
                     width: w as usize,

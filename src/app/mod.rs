@@ -211,7 +211,7 @@ impl CopyApp {
             self.notify_error(t!("toast.clipboard_unavailable"));
             return;
         };
-        if let Err(e) = clipboard::write_item(cb, &item) {
+        if let Err(e) = clipboard::write_item(cb, &item, self.selected_tab.is_some()) {
             self.notify_error(t!("toast.copy_failed", error = e));
             return;
         }
@@ -736,7 +736,9 @@ impl CopyApp {
                 for row in rows {
                     if let Some(hash) = &row.thumb {
                         if !self.thumbs.contains_key(hash) {
-                            if let Some(tex) = load_thumbnail(ctx, hash) {
+                            if let Some(tex) =
+                                load_thumbnail(ctx, hash, self.selected_tab.is_some())
+                            {
                                 self.thumbs.insert(hash.clone(), tex);
                             }
                         }

@@ -48,6 +48,44 @@ pub fn images_dir() -> PathBuf {
     crate::history::data_dir().join("images")
 }
 
+pub fn pinned_dir(history_images: &Path) -> PathBuf {
+    history_images.with_file_name("pinned-images")
+}
+
+pub fn item_images_dir(pinned: bool) -> PathBuf {
+    if pinned {
+        pinned_dir(&images_dir())
+    } else {
+        images_dir()
+    }
+}
+
+/// Copy ciphertext only. Both durable files must exist before a pin is committed.
+/// Interrupted copies are unreferenced and can be swept on the next startup.
+pub fn copy_to_pinned(source: &Path, hash: &str) -> Result<(), String> {
+    let dest = pinned_dir(source);
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    for variant in [Variant::Full, Variant::Thumb] {
+        let target = path(&dest, hash, variant);
+        if target.is_file() {
+            continue;
+        }
+        let tmp = target.with_extension("tmp");
+        let result = (|| {
+            std::fs::copy(path(source, hash, variant), &tmp)?;
+            std::fs::File::open(&tmp)?.sync_all()?;
+            std::fs::rename(&tmp, &target)
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e.to_string());
+        }
+    }
+    std::fs::File::open(&dest)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())
+}
+
 pub fn path(dir: &Path, hash: &str, variant: Variant) -> PathBuf {
     dir.join(format!("{hash}.{}.enc", variant.suffix()))
 }

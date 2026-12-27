@@ -54,6 +54,8 @@ impl CopyApp {
     fn select_tab(&mut self, tab: Option<i64>) {
         if self.selected_tab != tab {
             self.selected_tab = tab;
+            // A missing history file must not cache a failure for its pinned copy.
+            self.thumbs.clear();
             self.selected = 0;
             self.scroll_to_selected = true;
             self.scroll_to_tab = true;
@@ -511,7 +513,8 @@ mod tests {
 
     #[test]
     fn refused_history_mark_shows_error_instead_of_success() {
-        let dir = std::env::temp_dir().join(format!("veltipa-ui-refused-mark-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("veltipa-ui-refused-mark-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (store, _) = crate::storage::Store::open(
             dir.join("h.db"),

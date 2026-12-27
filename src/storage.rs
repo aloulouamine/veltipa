@@ -238,7 +238,7 @@ fn worker(
                 let r = rt.block_on(db.exec("DELETE FROM items"));
                 if r.is_ok() {
                     if let Some(dir) = &images_dir {
-                        rt.block_on(db.sweep_images(dir));
+                        rt.block_on(db.sweep_images(dir, &["items"]));
                     }
                 }
                 r
@@ -246,11 +246,11 @@ fn worker(
             Cmd::Tabs(edit, ack) => {
                 let result = rt.block_on(async {
                     if let Some(edit) = edit {
-                        let (hashes, _) = db.image_refs(&["items", "pinned_items"]).await?;
                         // The chooser may outlive the history entry (expiry/eviction).
                         // Do not save an image whose last owner already released it.
                         if let TabEdit::Pin(_, item) = &edit {
                             if item.kind == ItemKind::Image {
+                                let (hashes, _) = db.image_refs(&["items"]).await?;
                                 let incomplete = images_dir.as_ref().is_some_and(|dir| {
                                     !crate::media::full_path(dir, &item.text).is_file()
                                         || !crate::media::thumb_path(dir, &item.text).is_file()
@@ -258,12 +258,19 @@ fn worker(
                                 if !hashes.contains(&item.text) || incomplete {
                                     return Err(t!("row.missing").into());
                                 }
+                                if let Some(dir) = &images_dir {
+                                    if let Err(e) = crate::media::copy_to_pinned(dir, &item.text) {
+                                        db.sweep_images(&crate::media::pinned_dir(dir), &["pinned_items"]).await;
+                                        return Err(e);
+                                    }
+                                }
                             }
                         }
-                        db.edit_tab(edit).await?;
+                        let result = db.edit_tab(edit).await;
                         if let Some(dir) = &images_dir {
-                            db.release_images(dir, hashes).await;
+                            db.sweep_images(&crate::media::pinned_dir(dir), &["pinned_items"]).await;
                         }
+                        result?;
                     }
                     let tabs = db.tabs().await?;
                     let locked: usize = tabs.iter().map(|t| t.locked).sum();
@@ -423,9 +430,9 @@ impl Db {
         Ok((hashes, unreadable))
     }
 
-    /// Deletes the files of `hashes` that neither the history nor a tab references.
+    /// History files are owned only by history; pins have their own directory.
     async fn release_images(&mut self, dir: &Path, hashes: impl IntoIterator<Item = String>) {
-        match self.image_refs(&["items", "pinned_items"]).await {
+        match self.image_refs(&["items"]).await {
             Ok((owned, unreadable)) => {
                 for hash in hashes.into_iter().filter(|h| !owned.contains(h)) {
                     if unreadable == 0 {
@@ -441,9 +448,9 @@ impl Db {
         }
     }
 
-    /// Deletes every image file that no pinned item references.
-    async fn sweep_images(&mut self, dir: &Path) {
-        match self.image_refs(&["pinned_items"]).await {
+    /// Sweep only when every reference belonging to this directory is readable.
+    async fn sweep_images(&mut self, dir: &Path, tables: &[&str]) {
+        match self.image_refs(tables).await {
             Ok((pinned, 0)) => crate::media::remove_except(dir, &pinned),
             Ok((_, unreadable)) => {
                 log::warn!("images conservées : {unreadable} image(s) épinglée(s) illisible(s)")
@@ -886,6 +893,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_image_copy_never_commits_a_pin() {
+        let dir = temp_dir("failed-pin-copy");
+        let images = dir.join("images");
+        let pinned = dir.join("pinned-images");
+        let (store, _) =
+            Store::open(dir.join("h.db"), None, Some(images.clone()), keys([9; 32])).unwrap();
+        let saved =
+            crate::media::save_rgba(&images, 4, 4, vec![7; 64], &Cipher::new(&[9; 32])).unwrap();
+        let item = Item {
+            text: saved.hash.clone(),
+            kind: ItemKind::Image,
+            ..Default::default()
+        };
+        store.upsert(&item);
+        let tab = store.tabs(Some(TabEdit::Add("Pins".into()))).unwrap()[0].id;
+        // Full copy succeeds, thumbnail rename fails (simulates interrupted/failed pair).
+        let blocked = crate::media::thumb_path(&pinned, &saved.hash);
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(store.tabs(Some(TabEdit::Pin(tab, item.clone()))).is_err());
+        assert!(store.tabs(None).unwrap()[0].items.is_empty());
+        assert!(!crate::media::full_path(&pinned, &saved.hash).exists());
+        std::fs::remove_dir(blocked).unwrap();
+        store.tabs(Some(TabEdit::Pin(tab, item))).unwrap();
+        assert!(crate::media::full_path(&pinned, &saved.hash).is_file());
+        assert!(crate::media::thumb_path(&pinned, &saved.hash).is_file());
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pinned_images_survive_legacy_history_folder_cleanup() {
+        let dir = temp_dir("legacy-pin-images");
+        let images = dir.join("images");
+        let pinned = dir.join("pinned-images");
+        let path = dir.join("h.db");
+        let k = [9; 32];
+        let cipher = Cipher::new(&k);
+        let (store, _) = Store::open(path.clone(), None, Some(images.clone()), keys(k)).unwrap();
+        let saved = crate::media::save_rgba(&images, 4, 4, vec![7; 64], &cipher).unwrap();
+        let item = Item {
+            text: saved.hash.clone(),
+            kind: ItemKind::Image,
+            ..Default::default()
+        };
+        store.upsert(&item);
+        let tab = store.tabs(Some(TabEdit::Add("Pins".into()))).unwrap()[0].id;
+        store.tabs(Some(TabEdit::Pin(tab, item))).unwrap();
+        assert!(crate::media::full_path(&pinned, &saved.hash).is_file());
+        store.close(Duration::from_secs(5));
+        // 0.5.0 deletes this entire folder without knowing about tabs.
+        crate::media::remove_except(&images, &HashSet::new());
+        let (store, _) = Store::open(path, None, Some(images), keys(k)).unwrap();
+        assert_eq!(store.tabs(None).unwrap()[0].items.len(), 1);
+        for variant in [crate::media::Variant::Full, crate::media::Variant::Thumb] {
+            assert!(crate::media::load_rgba(&pinned, &saved.hash, variant, &cipher).is_ok());
+        }
+        store.tabs(Some(TabEdit::Delete(tab))).unwrap();
+        assert!(!crate::media::full_path(&pinned, &saved.hash).exists());
+        store.close(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn marking_scrubs_plaintext_from_database_and_wal_even_when_fragmented() {
         for pinned in [false, true] {
             let dir = temp_dir(if pinned { "scrub-pin" } else { "scrub-history" });
@@ -1102,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_images_live_until_the_last_history_or_tab_reference_is_removed() {
+    fn image_folders_have_independent_history_and_pin_ownership() {
         let k = crypto::generate_key();
         let dir = temp_dir("tabs-images");
         let images = dir.join("images");
@@ -1135,23 +1205,30 @@ mod tests {
         store.clear();
         store.cleanup_image(&saved.hash); // encoder's orphan cleanup uses the same ownership check
         store.tabs(None).unwrap(); // barrier
-        let full = crate::media::full_path(&images, &saved.hash);
+        assert!(!crate::media::full_path(&images, &saved.hash).exists());
+        let pinned = crate::media::pinned_dir(&images);
+        let full = crate::media::full_path(&pinned, &saved.hash);
         assert!(full.exists());
         assert!(crate::media::load_rgba(
-            &images,
+            &pinned,
             &saved.hash,
             crate::media::Variant::Thumb,
             &Cipher::new(&k)
         )
         .is_ok());
         store.close(Duration::from_secs(5));
-        let (store, history) = Store::open(path, None, Some(images), keys(k)).unwrap();
+        let (store, history) = Store::open(path, None, Some(images.clone()), keys(k)).unwrap();
         assert!(history.is_empty());
         store.tabs(Some(TabEdit::Delete(a))).unwrap();
         assert!(full.exists(), "second tab owns the file");
+        crate::media::save_rgba(&images, 4, 4, vec![255; 64], &Cipher::new(&k)).unwrap();
         store.upsert(&image);
         store.tabs(Some(TabEdit::Delete(b))).unwrap();
-        assert!(full.exists(), "history owns the file");
+        assert!(!full.exists(), "last unpin releases only the pinned file");
+        assert!(
+            crate::media::full_path(&images, &saved.hash).exists(),
+            "history has its own file"
+        );
         store.delete(&image);
         store.tabs(None).unwrap();
         assert!(!full.exists(), "last reference releases the file");
@@ -1160,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_history_leaves_only_pinned_image_files() {
+    fn clearing_history_leaves_separate_pinned_image_files() {
         let k = crypto::generate_key();
         let dir = temp_dir("clear-images");
         let images = dir.join("images");
@@ -1183,13 +1260,13 @@ mod tests {
             names.sort();
             names
         };
-        let expected = |items: &[&Item]| {
+        let expected = |folder: &Path, items: &[&Item]| {
             let mut names: Vec<_> = items
                 .iter()
                 .flat_map(|i| {
                     [
-                        crate::media::full_path(&images, &i.text),
-                        crate::media::thumb_path(&images, &i.text),
+                        crate::media::full_path(folder, &i.text),
+                        crate::media::thumb_path(folder, &i.text),
                     ]
                 })
                 .collect();
@@ -1211,7 +1288,11 @@ mod tests {
         }
         store.clear();
         assert_eq!(store.tabs(None).unwrap()[0].items.len(), 2);
-        assert_eq!(files(), expected(&[&pinned, &pinned_secret]));
+        assert!(files().is_empty());
+        let pin_dir = crate::media::pinned_dir(&images);
+        for file in expected(&pin_dir, &[&pinned, &pinned_secret]) {
+            assert!(file.is_file());
+        }
         store.close(Duration::from_secs(5));
 
         let late = save(6, false);
@@ -1222,8 +1303,8 @@ mod tests {
         assert_eq!(store.tabs(None).unwrap()[0].locked, 1);
         assert_eq!(
             files(),
-            expected(&[&pinned, &pinned_secret, &late]),
-            "nothing is swept while a pinned image cannot be identified"
+            expected(&images, &[]),
+            "an unreadable pinned image does not prevent history cleanup"
         );
         store.close(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
