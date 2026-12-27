@@ -1,11 +1,13 @@
 //! Historique du presse-papiers en mémoire : ajout, recherche, suppression.
 //! Chaque modification est répercutée en base via `storage::Store`.
 
+use crate::logging::LockExt;
 use crate::storage::Store;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Valeurs par défaut des limites (modifiables dans Réglages → Limites).
@@ -82,13 +84,18 @@ pub struct TextStats {
 pub struct ItemCache {
     search: OnceCell<String>,
     stats: OnceCell<TextStats>,
+    /// In-memory identity, preserved by snapshots, renewed by mutations.
+    identity: Arc<()>,
 }
 
 /// Une copie d'élément (envoi à la base, recopie…) repart d'un cache vide :
 /// inutile de dupliquer la clé de recherche, aussi longue que le texte.
 impl Clone for ItemCache {
     fn clone(&self) -> Self {
-        Self::default()
+        Self {
+            identity: self.identity.clone(),
+            ..Self::default()
+        }
     }
 }
 
@@ -185,6 +192,7 @@ pub struct History {
     /// Separate ownership: history retention and password cleanup never visit these.
     pub tabs: Vec<crate::storage::Tab>,
     tabs_version: u64,
+    tabs_revision: u64,
     limits: Limits,
     /// Absent dans les tests unitaires : historique purement en mémoire.
     store: Option<Store>,
@@ -201,29 +209,52 @@ struct OnDisk {
 
 impl History {
     /// Historique adossé à une base (éléments déjà chargés, du plus récent au plus ancien).
+    #[cfg(test)]
     pub fn with_store(store: Store, items: Vec<Item>) -> Self {
-        let tabs = store.tabs(None).unwrap_or_else(|e| {
+        let (revision, tabs) = store.tabs_versioned(None).unwrap_or_else(|e| {
             log::error!("onglets indisponibles : {e}");
-            Vec::new()
+            (0, Vec::new())
         });
         Self {
             items,
             tabs,
             tabs_version: 0,
+            tabs_revision: revision,
             store: Some(store),
             version: 0,
             limits: Limits::default(),
         }
     }
 
-    pub fn edit_tab(&mut self, edit: crate::storage::TabEdit) -> Result<(), String> {
-        let store = self
+    pub fn with_store_deferred(store: Store, items: Vec<Item>) -> Self {
+        Self {
+            items,
+            store: Some(store),
+            ..Self::default()
+        }
+    }
+
+    pub fn edit_tabs_shared(
+        history: &Arc<Mutex<Self>>,
+        edit: Option<crate::storage::TabEdit>,
+    ) -> Result<(), String> {
+        let store = history
+            .lock_safe()
             .store
-            .as_ref()
+            .clone()
             .ok_or_else(|| t!("tabs.unavailable").to_string())?;
-        self.tabs = store.tabs(Some(edit))?;
-        self.tabs_version += 1;
+        let (revision, tabs) = store.tabs_versioned(edit)?;
+        history.lock_safe().apply_tabs(revision, tabs);
         Ok(())
+    }
+
+    fn apply_tabs(&mut self, revision: u64, tabs: Vec<crate::storage::Tab>) {
+        // A startup refresh can complete after a newer UI edit.
+        if revision > self.tabs_revision {
+            self.tabs = tabs;
+            self.tabs_revision = revision;
+            self.tabs_version += 1;
+        }
     }
 
     pub fn tab_item(&self, tab: Option<i64>, index: usize) -> Option<&Item> {
@@ -373,6 +404,7 @@ impl History {
                 let mut item = self.items.remove(pos);
                 item.copied_at = now_secs();
                 item.sensitive |= new.sensitive;
+                item.cache = ItemCache::default();
                 if !new.meta.is_empty() && new.meta != item.meta {
                     item.meta = new.meta;
                     item.cache = ItemCache::default();
@@ -426,6 +458,7 @@ impl History {
 
     /// Marque (ou démarque) un élément comme mot de passe : il est alors chiffré
     /// en base, masqué à l'écran et exclu de la recherche.
+    #[cfg(test)]
     pub fn set_sensitive(&mut self, index: usize, sensitive: bool) -> bool {
         self.try_set_sensitive(index, sensitive)
             .unwrap_or_else(|e| {
@@ -434,6 +467,7 @@ impl History {
             })
     }
 
+    #[cfg(test)]
     pub fn try_set_sensitive(&mut self, index: usize, sensitive: bool) -> Result<bool, String> {
         let Some(old) = self.items.get(index).cloned() else {
             return Ok(false);
@@ -452,9 +486,56 @@ impl History {
         Ok(true)
     }
 
+    pub fn set_sensitive_shared(
+        history: &Arc<Mutex<Self>>,
+        old: &Item,
+        sensitive: bool,
+    ) -> Result<bool, String> {
+        let (old, new, pending) = {
+            let h = history.lock_safe();
+            let Some(old) = h
+                .items
+                .iter()
+                .find(|item| Arc::ptr_eq(&item.cache.identity, &old.cache.identity))
+                .cloned()
+            else {
+                return Ok(false);
+            };
+            if old.sensitive == sensitive {
+                return Ok(false);
+            }
+            let mut new = old.clone();
+            new.sensitive = sensitive;
+            new.cache = ItemCache::default();
+            // Ordering with later deletes/copies is fixed before releasing the lock.
+            let pending = h
+                .store
+                .as_ref()
+                .map(|s| s.replace_pending(&old, &new))
+                .transpose()?;
+            (old, new, pending)
+        };
+        if let Some(pending) = pending {
+            pending.recv().map_err(|e| e.to_string())??;
+        }
+        let mut h = history.lock_safe();
+        if let Some(index) = h
+            .items
+            .iter()
+            .position(|item| Arc::ptr_eq(&item.cache.identity, &old.cache.identity))
+        {
+            h.items[index] = new;
+            h.version += 1;
+            Ok(true)
+        } else {
+            Ok(false) // Removed, recopied or changed while waiting; never resurrect it.
+        }
+    }
+
     /// Applique la détection aux éléments déjà enregistrés (ex. un mot de passe
     /// Dashlane copié avant cette version) : chiffrés et masqués si `keep`,
     /// supprimés sinon. Renvoie le nombre d'éléments concernés.
+    #[cfg(test)]
     pub fn reclassify_probable_passwords(&mut self, keep: bool) -> usize {
         let targets: Vec<usize> = self
             .items
@@ -475,6 +556,37 @@ impl History {
             }
         }
         targets.len()
+    }
+
+    pub fn reclassify_shared(history: &Arc<Mutex<Self>>, keep: bool) -> Result<usize, String> {
+        let targets: Vec<_> = history
+            .lock_safe()
+            .items
+            .iter()
+            .filter(|it| {
+                it.kind == ItemKind::Text
+                    && !it.sensitive
+                    && crate::pasteboard::looks_like_password(&it.text)
+            })
+            .cloned()
+            .collect();
+        let mut changed = 0;
+        for item in targets {
+            if keep {
+                changed += usize::from(Self::set_sensitive_shared(history, &item, true)?);
+            } else {
+                let mut h = history.lock_safe();
+                if let Some(index) = h
+                    .items
+                    .iter()
+                    .position(|it| Arc::ptr_eq(&it.cache.identity, &item.cache.identity))
+                {
+                    h.remove(index);
+                    changed += 1;
+                }
+            }
+        }
+        Ok(changed)
     }
 
     pub fn sensitive_count(&self) -> usize {
@@ -688,6 +800,160 @@ pub fn legacy_json_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_tab_response_cannot_overwrite_a_newer_edit() {
+        let mut h = History::default();
+        h.apply_tabs(
+            2,
+            vec![crate::storage::Tab {
+                id: 1,
+                name: "new".into(),
+                items: vec![],
+                locked: 0,
+            }],
+        );
+        h.apply_tabs(1, vec![]);
+        assert_eq!(h.tabs[0].name, "new");
+        assert_eq!(h.tabs_version, 1);
+    }
+
+    #[test]
+    fn pending_mark_never_resurrects_or_overwrites_a_newer_copy() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        for recopy in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "veltipa-stale-mark-{recopy}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let path = dir.join("h.db");
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (store, _) = Store::open(
+                path.clone(),
+                None,
+                None,
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok([7; 32])
+                }),
+            )
+            .unwrap();
+            let item = Item::text("same ordinary text", 1, false);
+            store.upsert(&item);
+            let h = Arc::new(Mutex::new(History::with_store(
+                store.clone(),
+                vec![item.clone()],
+            )));
+            let worker_h = h.clone();
+            let marker =
+                std::thread::spawn(move || History::set_sensitive_shared(&worker_h, &item, true));
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            {
+                let mut h = h.lock_safe();
+                h.remove(0);
+                if recopy {
+                    h.push("same ordinary text".into());
+                }
+            }
+            release_tx.send(()).unwrap();
+            assert!(
+                !marker.join().unwrap().unwrap(),
+                "stale result must be ignored"
+            );
+            assert_eq!(h.lock_safe().len(), usize::from(recopy));
+            assert!(h.lock_safe().items().iter().all(|i| !i.sensitive));
+            store.close(Duration::from_secs(5));
+            let (store, loaded) = Store::open(path, None, None, Box::new(|| Ok([7; 32]))).unwrap();
+            assert_eq!(
+                loaded.len(),
+                usize::from(recopy),
+                "newer delete/copy wins on disk too"
+            );
+            assert!(loaded.iter().all(|i| !i.sensitive));
+            store.close(Duration::from_secs(5));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn pinned_startup_key_wait_leaves_history_available() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir =
+            std::env::temp_dir().join(format!("veltipa-startup-key-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("h.db");
+        let images = dir.join("images");
+        let k = [7; 32];
+        let (store, _) = Store::open(
+            path.clone(),
+            None,
+            Some(images.clone()),
+            Box::new(move || Ok(k)),
+        )
+        .unwrap();
+        let saved =
+            crate::media::save_rgba(&images, 4, 4, vec![7; 64], &crate::crypto::Cipher::new(&k))
+                .unwrap();
+        let item = Item {
+            text: saved.hash,
+            kind: ItemKind::Image,
+            sensitive: true,
+            ..Default::default()
+        };
+        store.upsert(&item);
+        let tab = store
+            .tabs(Some(crate::storage::TabEdit::Add("Pins".into())))
+            .unwrap()[0]
+            .id;
+        store
+            .tabs(Some(crate::storage::TabEdit::Pin(tab, item)))
+            .unwrap();
+        store.clear();
+        store.close(Duration::from_secs(5));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let loader = std::thread::spawn(move || {
+            let (store, items) = Store::open(
+                path,
+                None,
+                Some(images),
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(k)
+                }),
+            )
+            .unwrap();
+            let h = Arc::new(Mutex::new(History::with_store_deferred(
+                store.clone(),
+                items,
+            )));
+            ready_tx.send(h.clone()).unwrap();
+            History::edit_tabs_shared(&h, None).unwrap();
+            store
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let available = ready_rx.recv_timeout(Duration::from_secs(1));
+        if let Ok(h) = &available {
+            h.lock_safe().push("copy during startup key request".into());
+        }
+        release_tx.send(()).unwrap();
+        let store = loader.join().unwrap();
+        let h = available.expect("history startup must not wait for pinned secrets");
+        assert_eq!(
+            h.lock_safe().items()[0].text,
+            "copy during startup key request"
+        );
+        assert_eq!(h.lock_safe().tabs[0].items.len(), 1);
+        store.close(Duration::from_secs(5));
+        let _ = fs::remove_dir_all(dir);
+    }
 
     fn h() -> History {
         History::default()

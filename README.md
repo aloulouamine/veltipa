@@ -104,6 +104,8 @@ Au démarrage, les fichiers sans référence sont nettoyés dans chaque dossier 
 
 Les secrets épinglés restent chiffrés, masqués et exclus de la recherche. Si le chiffrement n'est pas disponible, l'enregistrement échoue avec un message explicite. Les éléments épinglés impossibles à déchiffrer sont conservés ; leur nombre est affiché dans l'onglet et dans la confirmation de suppression. Les flèches et les touches de validation/suppression restent dans l'éditeur ou les réglages lorsqu'ils sont ouverts.
 
+Les onglets sont chargés en arrière-plan au démarrage. Une demande de clé pour une épingle ou un marquage peut encore faire attendre l'action de l'interface, mais ne garde pas le verrou de l'historique : la surveillance peut continuer à enregistrer les copies. Les réponses anciennes ne remplacent pas des modifications plus récentes.
+
 ## Réglages
 
 <div align="center">

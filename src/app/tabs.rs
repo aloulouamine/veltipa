@@ -99,7 +99,7 @@ impl CopyApp {
     }
 
     pub(super) fn edit_tab(&mut self, edit: TabEdit) -> bool {
-        let result = self.history.lock_safe().edit_tab(edit);
+        let result = History::edit_tabs_shared(&self.history, Some(edit));
         match result {
             Ok(()) => {
                 self.prune_thumbs();
@@ -508,6 +508,66 @@ mod tests {
             pressed: true,
             repeat: false,
             modifiers,
+        }
+    }
+
+    #[test]
+    fn pending_keychain_does_not_lock_out_new_clipboard_items() {
+        for marking in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "veltipa-ui-key-wait-{marking}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (store, _) = crate::storage::Store::open(
+                dir.join("h.db"),
+                None,
+                None,
+                Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok([7; 32])
+                }),
+            )
+            .unwrap();
+            let mut app = app();
+            let item = Item::text("ordinary", 1, false);
+            store.upsert(&item);
+            app.history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+            assert!(app.edit_tab(TabEdit::Add("Pins".into())));
+            let tab = app.history.lock_safe().tabs[0].id;
+            let h = app.history.clone();
+            let watcher = std::thread::spawn(move || {
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let available = if let Ok(mut h) = h.try_lock() {
+                    h.push("copy while keychain pending".into());
+                    true
+                } else {
+                    false
+                };
+                release_tx.send(()).unwrap();
+                available
+            });
+            if marking {
+                app.toggle_sensitive(0);
+            } else {
+                assert!(app.edit_tab(TabEdit::Pin(tab, Item::text("secret", 1, true))));
+            }
+            assert!(
+                watcher.join().unwrap(),
+                "watcher blocked while keychain pending"
+            );
+            assert_eq!(
+                app.history.lock_safe().items()[0].text,
+                "copy while keychain pending"
+            );
+            if marking {
+                assert!(app.history.lock_safe().items()[1].sensitive);
+            }
+            store.close(Duration::from_secs(5));
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 

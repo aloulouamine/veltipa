@@ -2,9 +2,9 @@
 //! (réécriture de SQLite en Rust, fichier compatible SQLite).
 //!
 //! Toute la base vit dans un thread dédié : l'interface et la surveillance du
-//! presse-papiers lui envoient des commandes par canal. Celles de l'historique ne
-//! bloquent jamais l'appelant ; celles des onglets (`Store::tabs`) attendent la réponse
-//! de la base. Tout accès SQL est confiné à ce module, ce qui permet de changer de
+//! presse-papiers lui envoient des commandes par canal. Les copies et suppressions
+//! ne bloquent jamais l'appelant ; les onglets et le marquage attendent une réponse
+//! sans garder le verrou de l'historique. Tout accès SQL est confiné à ce module, ce qui permet de changer de
 //! moteur (rusqlite…) sans toucher au reste.
 //!
 //! Les mots de passe (`Item::sensitive`) sont chiffrés avant d'être écrits
@@ -33,7 +33,7 @@ enum Cmd {
     Replace(Item, Item, Sender<Result<(), String>>),
     Delete(Item),
     Clear,
-    Tabs(Option<TabEdit>, Sender<Result<Vec<Tab>, String>>),
+    Tabs(Option<TabEdit>, Sender<Result<(u64, Vec<Tab>), String>>),
     CleanupImage(String),
     Shutdown(Sender<()>),
 }
@@ -62,7 +62,7 @@ pub enum TabEdit {
     DeleteItem(i64),
 }
 
-/// Poignée vers le thread de la base. Clonable, envoi non bloquant sauf `tabs`.
+/// Poignée vers le thread de la base. Les commandes acquittées attendent hors verrou.
 #[derive(Clone)]
 pub struct Store {
     tx: Sender<Cmd>,
@@ -87,7 +87,12 @@ pub fn encryption_error() -> Option<String> {
 
 impl Store {
     /// Acknowledged writes: a failed pin must never look successfully saved.
+    #[cfg(test)]
     pub fn tabs(&self, edit: Option<TabEdit>) -> Result<Vec<Tab>, String> {
+        self.tabs_versioned(edit).map(|(_, tabs)| tabs)
+    }
+
+    pub fn tabs_versioned(&self, edit: Option<TabEdit>) -> Result<(u64, Vec<Tab>), String> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Cmd::Tabs(edit, tx))
@@ -130,12 +135,24 @@ impl Store {
     }
 
     /// Same content, stored differently (marked or unmarked): its image files are kept.
+    #[cfg(test)]
     pub fn replace(&self, old: &Item, new: &Item) -> Result<(), String> {
+        self.replace_pending(old, new)?
+            .recv()
+            .map_err(|e| e.to_string())?
+    }
+
+    /// Enqueue while holding the history lock, then wait after releasing it.
+    pub fn replace_pending(
+        &self,
+        old: &Item,
+        new: &Item,
+    ) -> Result<Receiver<Result<(), String>>, String> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Cmd::Replace(old.clone(), new.clone(), tx))
             .map_err(|e| e.to_string())?;
-        rx.recv().map_err(|e| e.to_string())?
+        Ok(rx)
     }
 
     pub fn delete(&self, item: &Item) {
@@ -214,7 +231,6 @@ fn worker(
             // and interrupted pin copies. Each folder has independent ownership.
             if let Some(dir) = &images_dir {
                 rt.block_on(db.sweep_images(dir, &["items"]));
-                rt.block_on(db.sweep_images(&crate::media::pinned_dir(dir), &["pinned_items"]));
             }
             let _ = ready.send(Ok(items));
         }
@@ -223,7 +239,13 @@ fn worker(
             return;
         }
     }
+    // Pinned secrets may prompt for the key. History is already available so
+    // the UI and watcher can start; only this worker writes pinned files.
+    if let Some(dir) = &images_dir {
+        rt.block_on(db.sweep_images(&crate::media::pinned_dir(dir), &["pinned_items"]));
+    }
     let mut shutdown_ack = None;
+    let mut tabs_revision = 0;
     for cmd in rx.iter() {
         let result = match cmd {
             Cmd::Upsert(item) => rt.block_on(db.upsert(&item)),
@@ -283,7 +305,8 @@ fn worker(
                     if locked > 0 {
                         log::warn!("{locked} élément(s) épinglé(s) non déchiffrable(s) (clé absente ou différente) : conservés");
                     }
-                    Ok(tabs)
+                    tabs_revision += 1;
+                    Ok((tabs_revision, tabs))
                 });
                 let _ = ack.send(result);
                 Ok(())
@@ -798,6 +821,9 @@ impl Db {
         let result = async {
             if let Some(old) = old {
                 self.delete(old).await?;
+            } else if !item.sensitive {
+                // A newer copy can follow a pending mark before its UI result.
+                self.delete(item).await?;
             }
             match &fingerprint {
                 Some(fp) => {
@@ -851,7 +877,7 @@ impl Db {
     }
 
     async fn delete(&mut self, item: &Item) -> Result<(), String> {
-        if item.sensitive {
+        if item.sensitive || matches!(&self.cipher, Some(Ok(_))) {
             if let Ok(fp) = self.cipher().map(|c| c.fingerprint(&item.text)) {
                 self.conn
                     .execute("DELETE FROM items WHERE fingerprint = ?1", [fp.as_str()])
@@ -948,6 +974,7 @@ mod tests {
         assert!(orphan.exists());
         store.close(Duration::from_secs(5));
         let (store, _) = Store::open(path, None, Some(images.clone()), keys(k)).unwrap();
+        store.tabs(None).unwrap(); // pinned startup cleanup runs after history becomes available
         assert!(
             !deleted_file.exists(),
             "startup catches up after key access returns"

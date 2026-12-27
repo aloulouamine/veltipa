@@ -95,6 +95,14 @@ impl CopyApp {
             settings.save_images,
         );
         clipboard::spawn_watcher(history.clone(), shared.clone(), cc.egui_ctx.clone());
+        let initial_history = history.clone();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = History::edit_tabs_shared(&initial_history, None) {
+                log::error!("onglets indisponibles : {e}");
+            }
+            ctx.request_repaint();
+        });
 
         let tray = match tray::create(&cc.egui_ctx) {
             Ok(t) => Some(t),
@@ -312,20 +320,18 @@ impl CopyApp {
             }
             return;
         }
-        let result = {
-            let mut h = self.history.lock_safe();
-            let Some(current) = h.items().get(index).map(|it| it.sensitive) else {
-                return;
+        let Some(item) = self.history.lock_safe().items().get(index).cloned() else {
+            return;
+        };
+        let now_sensitive =
+            match History::set_sensitive_shared(&self.history, &item, !item.sensitive) {
+                Ok(true) => !item.sensitive,
+                Ok(false) => return,
+                Err(error) => {
+                    self.notify_error(t!("tabs.save_failed", error = error));
+                    return;
+                }
             };
-            h.try_set_sensitive(index, !current).map(|_| !current)
-        };
-        let now_sensitive = match result {
-            Ok(value) => value,
-            Err(error) => {
-                self.notify_error(t!("tabs.save_failed", error = error));
-                return;
-            }
-        };
         if now_sensitive {
             self.notify(t!("toast.marked_password"));
         } else {
@@ -335,10 +341,13 @@ impl CopyApp {
 
     /// Applique la détection aux éléments déjà enregistrés.
     fn reclassify(&mut self) {
-        let n = self
-            .history
-            .lock_safe()
-            .reclassify_probable_passwords(self.settings.save_passwords);
+        let n = match History::reclassify_shared(&self.history, self.settings.save_passwords) {
+            Ok(n) => n,
+            Err(error) => {
+                self.notify_error(t!("tabs.save_failed", error = error));
+                return;
+            }
+        };
         if n > 0 {
             let what = if self.settings.save_passwords {
                 "chiffré(s) et masqué(s)"

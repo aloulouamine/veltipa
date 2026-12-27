@@ -58,7 +58,7 @@ fn main() -> eframe::Result<()> {
         // image à chiffrer), et une seule fois pour la base et les images.
         Box::new(keychain::shared_key),
     ) {
-        Ok((store, items)) => history::History::with_store(store, items),
+        Ok((store, items)) => history::History::with_store_deferred(store, items),
         Err(e) => {
             // L'app reste utilisable (historique en mémoire seulement) plutôt que de planter.
             log::error!("base indisponible, historique non sauvegardé : {e}");
