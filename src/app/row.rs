@@ -228,13 +228,17 @@ pub(super) fn row_ui(
                     12.5,
                     p.text,
                 ));
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                if tab.is_none() { "+" } else { "✎" },
-                FontId::proportional(17.0),
-                p.accent,
-            );
+            if tab.is_none() {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "+",
+                    FontId::proportional(17.0),
+                    p.accent,
+                );
+            } else {
+                icons::pencil(&painter, rect.center(), p.accent);
+            }
             if edit.clicked() {
                 action = if tab.is_none() {
                     RowAction::Pin
@@ -591,6 +595,51 @@ mod tests {
         assert_eq!(shown.height(), tile.height());
         // Le texte finit là où il commencerait de gauche à droite, vu dans le miroir.
         assert_eq!(rtl.text_start(54.0, 100.0), 346.0);
+    }
+
+    #[test]
+    fn hovered_row_paints_only_characters_the_loaded_fonts_have() {
+        use crate::i18n::Lang;
+        for lang in [Lang::En, Lang::Ar] {
+            for tab in [None, Some(1)] {
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx, lang);
+                let hist = Mutex::new(History::default());
+                let row = text_row("template");
+                let mut painted = String::new();
+                for _ in 0..3 {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(500.0, 200.0),
+                            )),
+                            events: vec![egui::Event::PointerMoved(egui::pos2(200.0, 30.0))],
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let p = crate::theme::palette_ctx(ui.ctx());
+                            row_ui(ui, &row, None, false, false, 0, &hist, tab, &p);
+                        },
+                    );
+                    output.textures_delta.clear();
+                    painted = output
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                }
+                assert_eq!(painted.contains('+'), tab.is_none(), "row is hovered");
+                let font = FontId::proportional(17.0);
+                assert!(
+                    ctx.fonts_mut(|f| f.has_glyphs(&font, &painted)),
+                    "{painted:?} (tab {tab:?}) has no glyph"
+                );
+            }
+        }
     }
 
     #[test]

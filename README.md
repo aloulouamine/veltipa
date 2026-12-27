@@ -29,7 +29,7 @@ L'application s'appelle désormais **Veltipa**. Quittez l'ancienne application C
 - **Vos secrets restent secrets.** Les copies de 1Password, Bitwarden ou du trousseau sont ignorées. Les mots de passe copiés depuis une extension de navigateur sont repérés automatiquement. Ceux que vous choisissez de garder, comme vos images, sont chiffrés en AES-256 avec une clé rangée dans le trousseau macOS.
 - **Tout ce que vous copiez, pas seulement du texte.** Captures d'écran avec vignette et aperçu, fichiers du Finder (vidéos, PDF, dossiers), liens.
 - **Retrouvé en une frappe.** Recherche instantanée, sans tenir compte des accents ni de la casse, dans des milliers d'éléments.
-- **Vos modèles, toujours à portée de main.** Créez autant d'onglets nommés que nécessaire, épinglez une copie avec le bouton **+** de sa ligne ou saisissez un **Nouveau texte**. Les textes restent modifiables (bouton **✎**) et conservent leurs retours à la ligne.
+- **Vos modèles, toujours à portée de main.** Créez autant d'onglets nommés que nécessaire, épinglez une copie avec le bouton **+** de sa ligne ou saisissez un **Nouveau texte**. Les textes restent modifiables (bouton crayon) et conservent leurs retours à la ligne.
 - **Dans votre langue.** 11 langues, interface entièrement en miroir pour l'arabe, chinois, japonais et coréen avec les polices du système.
 - **Léger et discret.** Écrit en Rust : le presse-papiers n'est lu que lorsqu'il change et la base vit dans son propre thread.
 
