@@ -535,8 +535,9 @@ mod tests {
         /// rôle juste après elle.
         fn assert_shortcuts_are_readable(&self, lang: i18n::Lang) {
             let inside = 14.0..=self.size.x - 14.0;
+            // Un rôle sur une ligne occupe au plus les 24 pt de sa rangée ; sur deux, plus.
             let one_line = |r: &Rect| {
-                r.height() < 24.0 && inside.contains(&r.left()) && inside.contains(&r.right())
+                r.height() < 25.0 && inside.contains(&r.left()) && inside.contains(&r.right())
             };
             for (key, label) in [
                 ("⌘⇧Z", "keys.open"),
@@ -828,6 +829,26 @@ mod tests {
                 assert!(row.bottom() <= shown.top());
                 screen.plain(Key::ArrowDown);
             }
+        }
+    }
+
+    #[test]
+    fn opening_the_panel_keeps_the_whole_selected_row_in_the_list() {
+        let items: Vec<Item> = (0..12)
+            .map(|n| item(&long(&format!("texte {n}"))))
+            .collect();
+        for n in 0..items.len() {
+            let mut screen = Screen::new(NORMAL, &items);
+            // Première ligne d'une liste non défilée : visible en entier.
+            let whole = screen.selected.expect("première ligne").height();
+            for _ in 0..n {
+                screen.plain(Key::ArrowDown);
+            }
+            screen.toggle();
+            let shown = screen.rect_of(&long(&format!("texte {n}")));
+            let row = screen.selected.expect("ligne sélectionnée");
+            assert!((row.height() - whole).abs() < 0.5, "{n} : {row:?}");
+            assert!(row.bottom() <= shown.expect("texte complet").top());
         }
     }
 

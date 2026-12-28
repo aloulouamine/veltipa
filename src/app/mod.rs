@@ -926,7 +926,10 @@ impl CopyApp {
                 }
                 let now = history::now_secs();
                 let mut clicked: Option<(usize, usize)> = None;
+                // Sans animation : la hauteur change sur deux images quand l'aperçu s'ouvre, et
+                // une animation déjà lancée dépasserait la ligne sélectionnée.
                 egui::ScrollArea::vertical()
+                    .animated(false)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
