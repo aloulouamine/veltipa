@@ -97,8 +97,15 @@ pub(super) struct Row {
     pub(super) thumb: Option<String>,
     /// Description propre aux images / fichiers.
     detail: String,
-    /// Mesures du texte, partagées entre la liste complète et la liste filtrée.
+    /// Mesures du texte, gardées avec l'élément (voir `ItemCache`).
     measures: Arc<Mutex<Measures>>,
+}
+
+impl Row {
+    /// Oublie les mesures, faites avec des polices qui ne servent plus.
+    pub(super) fn forget_measures(&self) {
+        *self.measures.lock_safe() = Measures::default();
+    }
 }
 
 /// Ce dont dépend la largeur d'un texte à l'écran.
@@ -118,7 +125,7 @@ impl TextKey {
 }
 
 #[derive(Default)]
-struct Measures {
+pub(crate) struct Measures {
     title_width: Option<(TextKey, f32)>,
     split: Option<(TextKey, f32, TextSplit)>,
 }
@@ -662,7 +669,7 @@ pub(super) fn build_row(i: usize, it: &history::Item) -> Row {
         item_kind: it.kind,
         thumb: None,
         detail: String::new(),
-        measures: Arc::default(),
+        measures: it.measures(),
     };
     match it.kind {
         ItemKind::Text => {}
@@ -1038,6 +1045,75 @@ mod tests {
                 assert_eq!(row.measures.lock_safe().split.is_none(), offscreen);
             }
         }
+    }
+
+    /// Exécute `check` dans une image egui.
+    fn in_frame(mut check: impl FnMut(&Ui)) {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::current());
+        let mut output = ctx.run_ui(Default::default(), |ui| check(ui));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn unchanged_items_are_not_measured_again_after_a_new_copy() {
+        let mut h = History::default();
+        h.push("mot ".repeat(60));
+        in_frame(|ui| {
+            let before = build_row(0, &h.items()[0]);
+            assert!(has_second_line(ui, &before, 372.0));
+            // Mesure volontairement fausse : la voir utilisée prouve que rien n'est remesuré.
+            let key = TextKey::current(ui);
+            before.measures.lock_safe().title_width = Some((key, 0.0));
+
+            h.push("autre ".repeat(60));
+            let added = build_row(0, &h.items()[0]);
+            assert!(added.measures.lock_safe().title_width.is_none());
+            assert!(has_second_line(ui, &added, 372.0));
+            let kept = build_row(1, &h.items()[1]);
+            assert!(!has_second_line(ui, &kept, 372.0), "mesure gardée");
+
+            let mut other_scale = key;
+            other_scale.pixels_per_point += 1.0;
+            kept.measures.lock_safe().title_width = Some((other_scale, 0.0));
+            assert!(has_second_line(ui, &kept, 372.0), "autre échelle");
+        });
+    }
+
+    #[test]
+    fn password_marks_and_pin_edits_start_from_fresh_measures() {
+        use crate::storage::{Store, TabEdit};
+        let dir = std::env::temp_dir().join(format!("veltipa-measures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) =
+            Store::open(dir.join("h.db"), None, None, Box::new(|| Ok([7; 32]))).unwrap();
+        let item = Item::text("mot ".repeat(60), 1, false);
+        store.upsert(&item);
+        let history = Arc::new(Mutex::new(History::with_store(store.clone(), vec![item])));
+        let row = |tab| build_row(0, history.lock_safe().tab_item(tab, 0).unwrap());
+
+        let clear = row(None);
+        for sensitive in [true, false] {
+            let old = history.lock_safe().items()[0].clone();
+            assert!(History::set_sensitive_shared(&history, &old, sensitive).unwrap());
+            assert!(!Arc::ptr_eq(&clear.measures, &row(None).measures));
+        }
+
+        let edit = |edit| History::edit_tabs_shared(&history, Some(edit)).unwrap();
+        edit(TabEdit::Add("Pins".into()));
+        let tab = history.lock_safe().tabs[0].id;
+        edit(TabEdit::Pin(tab, Item::text("court", 1, false)));
+        let id = history.lock_safe().pinned_id(tab, 0).unwrap();
+        in_frame(|ui| {
+            assert!(!has_second_line(ui, &row(Some(tab)), 372.0));
+        });
+        let edited = Item::text("mot ".repeat(60), 1, false);
+        edit(TabEdit::UpdateItem(id, edited));
+        in_frame(|ui| {
+            assert!(has_second_line(ui, &row(Some(tab)), 372.0));
+        });
+        store.close(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

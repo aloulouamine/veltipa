@@ -520,6 +520,119 @@ mod tests {
         }
     }
 
+    /// La langue est commune à tout le programme et le choix est enregistré : le test
+    /// se relance dans un processus à part, avec un dossier personnel jetable.
+    #[test]
+    fn language_change_does_not_keep_measures_from_the_old_fonts() {
+        const CHILD: &str = "VELTIPA_TEST_LANGUAGE_CHANGE";
+        if std::env::var_os(CHILD).is_none() {
+            let home =
+                std::env::temp_dir().join(format!("veltipa-ui-language-{}", std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::tabs::tests::language_change_does_not_keep_measures_from_the_old_fonts",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", &home)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&home);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let texts = || {
+            (10..70)
+                .step_by(2)
+                .map(|n| Item::text("한".repeat(n), 1, false))
+        };
+        let history = || {
+            let mut h = History::default();
+            for item in texts() {
+                h.push_item(item);
+            }
+            h.tabs = vec![crate::storage::Tab {
+                id: 1,
+                name: "One".into(),
+                items: texts()
+                    .zip(1..)
+                    .map(|(item, id)| crate::storage::PinnedItem { id, item })
+                    .collect(),
+                locked: 0,
+            }];
+            Arc::new(Mutex::new(h))
+        };
+        for tab in [None, Some(1)] {
+            i18n::set(i18n::Lang::Fr);
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx, i18n::Lang::Fr);
+            // Liste des langues affichée en entier, sans défilement.
+            ctx.all_styles_mut(|style| style.spacing.combo_height = 1_000.0);
+            let mut app = app();
+            app.history = history();
+            app.selected_tab = tab;
+            app.query.clear();
+            app.settings.language = "fr".into();
+            app.settings.auto_paste = false;
+            app.open_settings_on_start = true;
+            let frame = |app: &mut CopyApp, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540.0, 6_000.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+                });
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| match s.shape {
+                        egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let click = |app: &mut CopyApp, label: &str| {
+                let shown = (0..4).map(|_| frame(app, vec![])).last().unwrap();
+                let found = shown.iter().find(|(text, _)| text == label);
+                let pos = found.expect(label).1 + egui::vec2(4.0, 4.0);
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                frame(
+                    app,
+                    vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+                );
+            };
+            click(&mut app, i18n::Lang::Fr.native_name());
+            click(&mut app, i18n::Lang::Ko.native_name());
+            assert_eq!(i18n::current(), i18n::Lang::Ko);
+
+            let kept = (0..20).map(|_| frame(&mut app, vec![])).last().unwrap();
+            assert!(kept.iter().any(|(text, _)| text.starts_with("한한")));
+            app.history = history();
+            app.all_rows = None;
+            app.cache = None;
+            let fresh = (0..4).map(|_| frame(&mut app, vec![])).last().unwrap();
+            assert_eq!(kept, fresh, "onglet {tab:?}");
+        }
+    }
+
     #[test]
     fn pending_keychain_does_not_lock_out_new_clipboard_items() {
         for marking in [false, true] {
