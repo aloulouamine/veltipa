@@ -501,6 +501,7 @@ impl eframe::App for CopyApp {
         self.footer_ui(ui, &p, total);
         self.list_ui(ui, ctx, &p, &rows, total, &mut pending);
         if i18n::current() != previous_lang {
+            rows.iter().for_each(Row::forget_measures);
             self.all_rows = None;
             self.cache = None;
         }

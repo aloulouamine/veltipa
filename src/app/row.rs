@@ -1,6 +1,6 @@
 //! Lignes de la liste : calcul (aperçu, icône, statistiques) et dessin.
 
-use super::widgets::{line_prefix, prefix_width, single_line, unbroken_line, LinePrefix};
+use super::widgets::{line_prefix, single_line, unbroken_line, LinePrefix};
 use crate::history::{self, History, ItemKind};
 use crate::logging::LockExt;
 use crate::media::{self, Variant};
@@ -21,9 +21,6 @@ const SECOND_SIZE: f32 = 13.0;
 const PILL_GAP: f32 = 8.0;
 const PILL_PADDING: f32 = 14.0;
 const MIN_TITLE_WIDTH: f32 = 16.0;
-/// Marge avant de conclure sur un début de texte : ses dernières lettres peuvent se
-/// resserrer avec la suite (liaisons et ligatures arabes, syllabes coréennes…).
-const CUT_MARGIN: f32 = 2.0 * TITLE_SIZE;
 
 /// Nature du contenu, pour choisir l'icône de la ligne.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,6 +101,13 @@ pub(super) struct Row {
     measures: Arc<Mutex<Measures>>,
 }
 
+impl Row {
+    /// Oublie les mesures, faites avec des polices qui ne servent plus.
+    pub(super) fn forget_measures(&self) {
+        *self.measures.lock_safe() = Measures::default();
+    }
+}
+
 /// Ce dont dépend la largeur d'un texte à l'écran.
 #[derive(Clone, Copy, PartialEq)]
 struct TextKey {
@@ -120,19 +124,9 @@ impl TextKey {
     }
 }
 
-/// Largeur du titre, ou seulement de son début si `complete` est faux.
-#[derive(Clone, Copy)]
-struct TitleMeasure {
-    key: TextKey,
-    /// Nombre de caractères demandés.
-    chars: usize,
-    complete: bool,
-    width: f32,
-}
-
 #[derive(Default)]
 pub(crate) struct Measures {
-    title: Option<TitleMeasure>,
+    title_width: Option<(TextKey, f32)>,
     split: Option<(TextKey, f32, TextSplit)>,
 }
 
@@ -495,48 +489,15 @@ fn natural_width(ui: &Ui, text: &str, size: f32) -> f32 {
     unbroken_line(ui, text, size, Color32::PLACEHOLDER).size().x
 }
 
-/// Vrai si le titre dépasse `max_width`. Seul le début utile est mesuré : quelques
-/// caractères de plus qu'une ligne, puis le double tant que la réponse reste incertaine.
-fn title_overflows(ui: &Ui, row: &Row, max_width: f32) -> bool {
+fn title_width(ui: &Ui, row: &Row) -> f32 {
     let key = TextKey::current(ui);
-    let mut known = row
-        .measures
-        .lock_safe()
-        .title
-        .filter(|measure| measure.key == key);
-    loop {
-        if let Some(measure) = known {
-            if measure.complete {
-                return measure.width > max_width;
-            }
-            if measure.width > max_width + CUT_MARGIN {
-                return true;
-            }
-        }
-        let one_line = ((max_width + CUT_MARGIN) / (TITLE_SIZE * 0.4)) as usize;
-        let chars = one_line.max(known.map_or(0, |measure| measure.chars * 2));
-        let measure = measure_title(ui, &row.title, key, chars);
-        row.measures.lock_safe().title = Some(measure);
-        known = Some(measure);
+    let cached = row.measures.lock_safe().title_width;
+    if let Some((_, width)) = cached.filter(|(k, _)| *k == key) {
+        return width;
     }
-}
-
-/// Mesure les `chars` premiers caractères du titre. La fin d'un début coupé est retirée
-/// jusqu'à une lettre ou un chiffre : la suite du texte peut changer la forme ou le sens
-/// d'écriture des signes, espaces et émojis qui la précèdent.
-fn measure_title(ui: &Ui, title: &str, key: TextKey, chars: usize) -> TitleMeasure {
-    let cut = title.char_indices().nth(chars).map(|(end, _)| end);
-    let end = cut.map_or(title.len(), |end| {
-        title[..end]
-            .trim_end_matches(|c: char| !c.is_alphanumeric())
-            .len()
-    });
-    TitleMeasure {
-        key,
-        chars,
-        complete: cut.is_none(),
-        width: prefix_width(ui, title, end, TITLE_SIZE),
-    }
+    let width = natural_width(ui, &row.title, TITLE_SIZE);
+    row.measures.lock_safe().title_width = Some((key, width));
+    width
 }
 
 /// Une ligne unique ne devient haute que si elle ne tient réellement pas.
@@ -547,7 +508,7 @@ fn has_second_line(ui: &Ui, row: &Row, max_width: f32) -> bool {
     if row.sensitive || row.item_kind != ItemKind::Text {
         return false;
     }
-    row.has_more || title_overflows(ui, row, max_width)
+    row.has_more || title_width(ui, row) > max_width
 }
 
 fn text_split(ui: &Ui, row: &Row, max_width: f32) -> TextSplit {
@@ -567,7 +528,7 @@ fn compute_split(ui: &Ui, row: &Row, max_width: f32) -> TextSplit {
             wrap: None,
             long_text: row.hidden_lines == 0
                 && (row.has_more
-                    || title_overflows(ui, row, max_width)
+                    || title_width(ui, row) > max_width
                     || natural_width(ui, second, SECOND_SIZE) > max_width),
         };
     }
@@ -1086,43 +1047,35 @@ mod tests {
         }
     }
 
-    /// Exécute `check` dans une image egui, avec les polices de la langue `lang`.
-    fn in_frame(lang: crate::i18n::Lang, mut check: impl FnMut(&Ui)) {
+    /// Exécute `check` dans une image egui.
+    fn in_frame(mut check: impl FnMut(&Ui)) {
         let ctx = egui::Context::default();
-        crate::theme::install(&ctx, lang);
+        crate::theme::install(&ctx, crate::i18n::current());
         let mut output = ctx.run_ui(Default::default(), |ui| check(ui));
         output.textures_delta.clear();
-    }
-
-    /// Mesure volontairement fausse : la voir utilisée prouve que rien n'est remesuré.
-    fn fake_measure(ui: &Ui) -> TitleMeasure {
-        TitleMeasure {
-            key: TextKey::current(ui),
-            chars: 0,
-            complete: true,
-            width: 0.0,
-        }
     }
 
     #[test]
     fn unchanged_items_are_not_measured_again_after_a_new_copy() {
         let mut h = History::default();
         h.push("mot ".repeat(60));
-        in_frame(crate::i18n::current(), |ui| {
+        in_frame(|ui| {
             let before = build_row(0, &h.items()[0]);
             assert!(has_second_line(ui, &before, 372.0));
-            before.measures.lock_safe().title = Some(fake_measure(ui));
+            // Mesure volontairement fausse : la voir utilisée prouve que rien n'est remesuré.
+            let key = TextKey::current(ui);
+            before.measures.lock_safe().title_width = Some((key, 0.0));
 
             h.push("autre ".repeat(60));
             let added = build_row(0, &h.items()[0]);
-            assert!(added.measures.lock_safe().title.is_none());
+            assert!(added.measures.lock_safe().title_width.is_none());
             assert!(has_second_line(ui, &added, 372.0));
             let kept = build_row(1, &h.items()[1]);
             assert!(!has_second_line(ui, &kept, 372.0), "mesure gardée");
 
-            let mut other_scale = fake_measure(ui);
-            other_scale.key.pixels_per_point += 1.0;
-            kept.measures.lock_safe().title = Some(other_scale);
+            let mut other_scale = key;
+            other_scale.pixels_per_point += 1.0;
+            kept.measures.lock_safe().title_width = Some((other_scale, 0.0));
             assert!(has_second_line(ui, &kept, 372.0), "autre échelle");
         });
     }
@@ -1151,74 +1104,16 @@ mod tests {
         let tab = history.lock_safe().tabs[0].id;
         edit(TabEdit::Pin(tab, Item::text("court", 1, false)));
         let id = history.lock_safe().pinned_id(tab, 0).unwrap();
-        in_frame(crate::i18n::current(), |ui| {
+        in_frame(|ui| {
             assert!(!has_second_line(ui, &row(Some(tab)), 372.0));
         });
         let edited = Item::text("mot ".repeat(60), 1, false);
         edit(TabEdit::UpdateItem(id, edited));
-        in_frame(crate::i18n::current(), |ui| {
+        in_frame(|ui| {
             assert!(has_second_line(ui, &row(Some(tab)), 372.0));
         });
         store.close(std::time::Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn heights_from_a_text_prefix_match_the_whole_text() {
-        use crate::i18n::Lang;
-        for (lang, sample) in [
-            (Lang::Fr, "La nouvelle version range ses copies, enfin ! "),
-            (Lang::Fr, "iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii"),
-            (Lang::Fr, "👩‍👩‍👧‍👦👍🏽🇫🇷"),
-            (Lang::Fr, "abc ...... (12) مرحبا بكم "),
-            (
-                Lang::Ar,
-                "مرحبا بكم في الحافظة (رقم 12345)، لا إله، Veltipa. ",
-            ),
-            (Lang::ZhHans, "【通知】今天下午三点开会，请准时参加。"),
-            (Lang::ZhHans, "한국어 문장입니다 "),
-        ] {
-            in_frame(lang, |ui| {
-                for repeat in [1, 3, 12] {
-                    let text = sample.repeat(repeat);
-                    let exact = natural_width(ui, &text_row(&text).title, TITLE_SIZE);
-                    // Aucune coupure ne fait croire qu'un texte trop court dépasse.
-                    for chars in 0..text.chars().count().min(120) {
-                        let cut = measure_title(ui, &text, TextKey::current(ui), chars);
-                        assert!(cut.width <= exact + CUT_MARGIN, "{text:?}, {chars}");
-                    }
-                    let near = [-30.0, -28.0, -1.0, 0.0, 1.0].map(|d| exact + d);
-                    let mut widths = vec![1.0, 16.0, 40.0, 41.5, 60.0, 212.0, 372.0, 1_000.0];
-                    widths.extend(near.into_iter().filter(|w| *w > 0.0));
-                    widths.sort_by(f32::total_cmp);
-                    // Même ligne élargie peu à peu, puis lignes jamais mesurées.
-                    let resized = text_row(&text);
-                    for width in widths {
-                        for row in [&resized, &text_row(&text)] {
-                            assert_eq!(
-                                has_second_line(ui, row, width),
-                                exact > width,
-                                "{text:?}, {width} / {exact}"
-                            );
-                        }
-                    }
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn long_titles_are_measured_only_as_far_as_one_line() {
-        let row = text_row(&"mot ".repeat(225));
-        in_frame(crate::i18n::current(), |ui| {
-            assert!(has_second_line(ui, &row, 372.0));
-            let measure = row.measures.lock_safe().title.unwrap();
-            assert!(!measure.complete && measure.chars < 100);
-            // Fenêtre élargie : la mesure s'allonge, sans aller au bout du texte.
-            assert!(has_second_line(ui, &row, 700.0));
-            let measure = row.measures.lock_safe().title.unwrap();
-            assert!(!measure.complete && measure.chars < 300);
-        });
     }
 
     #[test]

@@ -117,20 +117,6 @@ pub(super) fn unbroken_line(ui: &Ui, text: &str, size: f32, color: Color32) -> A
     }
 }
 
-/// Largeur du début `text[..end]`, composé dans le même sens que le texte entier.
-pub(super) fn prefix_width(ui: &Ui, text: &str, end: usize, size: f32) -> f32 {
-    let (prefix, color) = (&text[..end], Color32::PLACEHOLDER);
-    if needs_bidi(text) {
-        let rtl_base = i18n::is_rtl() || i18n::starts_rtl(text);
-        ui.painter()
-            .layout_job(bidi_job_with_base(prefix, size, color, rtl_base))
-            .size()
-            .x
-    } else {
-        unbroken_line(ui, prefix, size, color).size().x
-    }
-}
-
 pub(super) fn line_prefix(ui: &Ui, text: &str, size: f32, max_width: f32) -> LinePrefix {
     let fits = |s: &str| unbroken_line(ui, s, size, Color32::PLACEHOLDER).size().x <= max_width;
     if fits(text) {
