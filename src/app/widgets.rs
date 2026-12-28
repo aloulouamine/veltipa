@@ -99,30 +99,29 @@ pub(super) fn single_line(
 ///
 /// `consumed` est un indice d'octet dans `text`. Quand c'est possible, la coupure
 /// revient au dernier espace afin que la ligne suivante commence par un mot entier.
+///
+/// `shown` est la fin de la partie affichée, sans les espaces de la coupure.
+#[derive(Clone, Copy)]
 pub(super) struct LinePrefix {
-    pub galley: Arc<egui::Galley>,
+    pub shown: usize,
     pub consumed: usize,
 }
 
-pub(super) fn line_prefix(
-    ui: &Ui,
-    text: &str,
-    size: f32,
-    color: Color32,
-    max_width: f32,
-) -> LinePrefix {
-    let layout = |s: &str| {
-        if needs_bidi(s) {
-            ui.painter().layout_job(bidi_job(s, size, color))
-        } else {
-            ui.painter()
-                .layout_no_wrap(s.to_owned(), FontId::proportional(size), color)
-        }
-    };
-    let full = layout(text);
-    if full.size().x <= max_width {
+/// Une ligne entière, sans troncature.
+pub(super) fn unbroken_line(ui: &Ui, text: &str, size: f32, color: Color32) -> Arc<egui::Galley> {
+    if needs_bidi(text) {
+        ui.painter().layout_job(bidi_job(text, size, color))
+    } else {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(size), color)
+    }
+}
+
+pub(super) fn line_prefix(ui: &Ui, text: &str, size: f32, max_width: f32) -> LinePrefix {
+    let fits = |s: &str| unbroken_line(ui, s, size, Color32::PLACEHOLDER).size().x <= max_width;
+    if fits(text) {
         return LinePrefix {
-            galley: full,
+            shown: text.len(),
             consumed: text.len(),
         };
     }
@@ -135,7 +134,7 @@ pub(super) fn line_prefix(
     let (mut lo, mut hi) = (0, boundaries.len() - 1);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if layout(&text[..boundaries[mid]]).size().x <= max_width {
+        if fits(&text[..boundaries[mid]]) {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -164,7 +163,7 @@ pub(super) fn line_prefix(
         consumed += c.len_utf8();
     }
     LinePrefix {
-        galley: layout(text[..shown_end].trim_end()),
+        shown: text[..shown_end].trim_end().len(),
         consumed,
     }
 }

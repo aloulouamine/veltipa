@@ -490,6 +490,7 @@ impl eframe::App for CopyApp {
 
         let mut pending = self.handle_keys(ctx, &rows);
         let previous_tab = self.selected_tab;
+        let previous_lang = i18n::current();
         self.header_ui(ui, ctx, &p, rows.len(), total);
         if self.selected_tab != previous_tab || self.keys_owned_by_panel() {
             pending = Pending::default();
@@ -498,6 +499,10 @@ impl eframe::App for CopyApp {
         let total = self.history.lock_safe().tab_len(self.selected_tab);
         self.footer_ui(ui, &p, total);
         self.list_ui(ui, ctx, &p, &rows, total, &mut pending);
+        if i18n::current() != previous_lang {
+            self.all_rows = None;
+            self.cache = None;
+        }
         self.show_toast(ctx, &p);
         self.tab_dialog_ui(ctx, &p);
 
