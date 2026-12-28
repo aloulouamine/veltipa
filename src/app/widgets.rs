@@ -97,8 +97,8 @@ pub(super) fn single_line(
 
 /// Plus long préfixe qui tient sur une ligne, sans ellipse.
 ///
-/// `consumed` est un indice d'octet dans `text`. Quand c'est possible, la coupure
-/// revient au dernier espace afin que la ligne suivante commence par un mot entier.
+/// `consumed` est un indice d'octet dans `text`. Quand c'est possible, la coupure ne
+/// sépare pas un mot ; entre deux caractères chinois ou japonais, elle est permise.
 ///
 /// `shown` est la fin de la partie affichée, sans les espaces de la coupure.
 #[derive(Clone, Copy)]
@@ -140,32 +140,48 @@ pub(super) fn line_prefix(ui: &Ui, text: &str, size: f32, max_width: f32) -> Lin
             hi = mid - 1;
         }
     }
-    let fitted = &text[..boundaries[lo]];
-    let word_end = fitted
+    let cut = line_break(text, boundaries[lo]);
+    LinePrefix {
+        shown: text[..cut].trim_end().len(),
+        consumed: text.len() - text[cut..].trim_start().len(),
+    }
+}
+
+/// Dernière coupure permise dans `text[..=fitted]`, ou `fitted` s'il n'y en a aucune.
+fn line_break(text: &str, fitted: usize) -> usize {
+    text[..fitted]
         .char_indices()
         .rev()
-        .find(|(_, c)| c.is_whitespace())
-        .map(|(i, _)| i)
-        .filter(|i| *i > 0);
-    let shown_end = word_end.unwrap_or(boundaries[lo]);
-    let mut consumed = if word_end.is_some() {
-        shown_end
-    } else {
-        boundaries[lo]
-    };
-    while consumed < text.len() {
-        let Some(c) = text[consumed..].chars().next() else {
-            break;
-        };
-        if !c.is_whitespace() {
-            break;
-        }
-        consumed += c.len_utf8();
-    }
-    LinePrefix {
-        shown: text[..shown_end].trim_end().len(),
-        consumed,
-    }
+        .map(|(i, prev)| (i + prev.len_utf8(), prev))
+        .find(|&(end, prev)| {
+            text[end..]
+                .chars()
+                .next()
+                .is_some_and(|next| can_break_between(prev, next))
+        })
+        .map_or(fitted, |(end, _)| end)
+}
+
+/// Coupure permise autour d'un espace ou d'un caractère chinois ou japonais, sauf avant
+/// une ponctuation fermante ou après une ponctuation ouvrante.
+fn can_break_between(prev: char, next: char) -> bool {
+    const NOT_AT_START: &str = "、。，．・：；？！!?,.:;)]}）］｝〕〉》」』】〗〙”’…‥ー々〻゛゜ヽヾゝゞぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ\u{3099}\u{309A}\u{FE0F}";
+    const NOT_AT_END: &str = "([{（［｛〔〈《「『【〖〘“‘";
+    prev.is_whitespace()
+        || next.is_whitespace()
+        || ((is_chinese_or_japanese(prev) || is_chinese_or_japanese(next))
+            && !NOT_AT_END.contains(prev)
+            && !NOT_AT_START.contains(next))
+}
+
+fn is_chinese_or_japanese(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2E80}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{20000}'..='\u{3FFFF}'
+    )
 }
 
 /// Ligne horizontale dans le sens de lecture : de droite à gauche en arabe.
@@ -384,6 +400,47 @@ pub(super) fn anchored_popup<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Coupe `text` à la largeur exacte de `fitted` : (partie affichée, suite).
+    fn cut_at_width_of<'a>(text: &'a str, fitted: &str) -> (&'a str, &'a str) {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, crate::i18n::Lang::ZhHans);
+        let mut cut = None;
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let width = unbroken_line(ui, fitted, 14.0, Color32::PLACEHOLDER)
+                .size()
+                .x;
+            cut = Some(line_prefix(ui, text, 14.0, width));
+        });
+        output.textures_delta.clear();
+        let cut = cut.unwrap();
+        (&text[..cut.shown], &text[cut.consumed..])
+    }
+
+    #[test]
+    fn line_prefix_keeps_every_word_that_fits() {
+        let text = "aaa bbb ccc";
+        assert_eq!(cut_at_width_of(text, "aaa bbb"), ("aaa bbb", "ccc"));
+        assert_eq!(cut_at_width_of(text, "aaa bbb "), ("aaa bbb", "ccc"));
+        assert_eq!(cut_at_width_of(text, "aaa bb"), ("aaa", "bbb ccc"));
+        assert_eq!(cut_at_width_of("aaaaaa", "aaa"), ("aaa", "aaa"));
+    }
+
+    #[test]
+    fn line_prefix_breaks_between_ideographs_after_an_early_space() {
+        assert_eq!(
+            cut_at_width_of("【通知】 今天下午三点开会", "【通知】 今天下午"),
+            ("【通知】 今天下午", "三点开会")
+        );
+        assert_eq!(
+            cut_at_width_of("【通知】 今天下午。明天", "【通知】 今天下午"),
+            ("【通知】 今天下", "午。明天")
+        );
+        assert_eq!(
+            cut_at_width_of("한국어 문장입니다", "한국어 문장"),
+            ("한국어", "문장입니다")
+        );
+    }
 
     /// Simule des clics de souris sur une petite interface : un bouton « Réglages »
     /// ouvrant un panneau qui contient une liste déroulante.

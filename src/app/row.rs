@@ -905,6 +905,27 @@ mod tests {
     }
 
     #[test]
+    fn sentence_filling_exactly_two_lines_is_not_marked_as_long() {
+        let (first, second) = (
+            "Une première moitié de phrase",
+            "puis la seconde moitié voici",
+        );
+        let row = text_row(&format!("{first} {second}"));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::current());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let p = crate::theme::palette_ctx(ui.ctx());
+            let width = natural_width(ui, first, TITLE_SIZE);
+            assert!(natural_width(ui, &format!("phrase {second}"), SECOND_SIZE) > width);
+            let layout = layout_text(ui, &row, width, &p);
+            assert_eq!(layout.first.text(), first);
+            assert_eq!(layout.second.unwrap().text(), second);
+            assert!(layout.pill.is_none());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn multi_megabyte_text_keeps_only_bounded_row_previews() {
         let text = "mot ".repeat(750_000);
         let row = text_row(&text);
