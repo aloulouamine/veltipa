@@ -80,7 +80,7 @@ impl Kind {
 #[derive(Clone)]
 pub(super) struct Row {
     pub(super) index: usize,
-    title: String,
+    pub(super) title: String,
     /// Prochaine ligne non vide d'un texte multiligne.
     second_line: Option<String>,
     /// Nombre de lignes physiques après `second_line`.
@@ -91,14 +91,14 @@ pub(super) struct Row {
     copied_at: u64,
     lines: usize,
     chars: usize,
-    sensitive: bool,
-    item_kind: ItemKind,
+    pub(super) sensitive: bool,
+    pub(super) item_kind: ItemKind,
     /// Image : empreinte (vignette) ; fichiers : chemins pour l'infobulle.
     pub(super) thumb: Option<String>,
     /// Description propre aux images / fichiers.
-    detail: String,
+    pub(super) detail: String,
     /// Mesures du texte, gardées avec l'élément (voir `ItemCache`).
-    measures: Arc<Mutex<Measures>>,
+    pub(super) measures: Arc<Mutex<Measures>>,
 }
 
 impl Row {
@@ -106,17 +106,26 @@ impl Row {
     pub(super) fn forget_measures(&self) {
         *self.measures.lock_safe() = Measures::default();
     }
+
+    /// « 12 lignes · 525 car. » pour l'aperçu complet.
+    pub(super) fn counts_text(&self) -> String {
+        format!(
+            "{} · {}",
+            lines_text(self.lines, crate::i18n::current()),
+            chars_text(self.chars)
+        )
+    }
 }
 
 /// Ce dont dépend la largeur d'un texte à l'écran.
 #[derive(Clone, Copy, PartialEq)]
-struct TextKey {
+pub(super) struct TextKey {
     lang: crate::i18n::Lang,
     pixels_per_point: f32,
 }
 
 impl TextKey {
-    fn current(ui: &Ui) -> Self {
+    pub(super) fn current(ui: &Ui) -> Self {
         Self {
             lang: crate::i18n::current(),
             pixels_per_point: ui.pixels_per_point(),
@@ -391,13 +400,7 @@ pub(super) fn row_ui(
     resp.on_hover_ui(|ui| {
         ui.set_max_width(440.0);
         if let Some(tex) = thumb {
-            let [w, h] = tex.size();
-            let scale = (420.0 / w as f32).min(320.0 / h as f32).min(1.0);
-            ui.add(egui::Image::new((
-                tex.id(),
-                egui::vec2(w as f32, h as f32) * scale,
-            )));
-            ui.label(super::widgets::wt(&row.detail, 11.5, p.text));
+            image_details(ui, tex, &row.detail, p);
             return;
         }
         let text = if row.sensitive {
@@ -409,6 +412,19 @@ pub(super) fn row_ui(
         super::widgets::paragraph(ui, &text, 12.5, color);
     });
     action
+}
+
+/// Image en plus grand et sa description (info-bulle et aperçu complet).
+pub(super) fn image_details(ui: &mut Ui, tex: &egui::TextureHandle, detail: &str, p: &Palette) {
+    let [w, h] = tex.size();
+    let scale = (ui.available_width().min(420.0) / w as f32)
+        .min(320.0 / h as f32)
+        .min(1.0);
+    ui.add(egui::Image::new((
+        tex.id(),
+        egui::vec2(w as f32, h as f32) * scale,
+    )));
+    ui.label(super::widgets::wt(detail, 11.5, p.text));
 }
 
 /// Miroir horizontal d'une ligne pour les langues écrites de droite à gauche : le
@@ -596,6 +612,11 @@ fn layout_text(ui: &Ui, row: &Row, max_width: f32, p: &Palette) -> TextLayout {
 fn more_lines_text(n: usize, lang: crate::i18n::Lang) -> String {
     let template = crate::i18n::tr_in(lang, more_lines_key(n, lang));
     crate::i18n::fill(template, &[("n", &n as &dyn std::fmt::Display)])
+}
+
+/// Nombre de lignes, accordé dans chaque langue : le texte de la pastille sans son « + ».
+fn lines_text(n: usize, lang: crate::i18n::Lang) -> String {
+    more_lines_text(n, lang).trim_start_matches('+').to_string()
 }
 
 fn more_lines_key(n: usize, lang: crate::i18n::Lang) -> &'static str {
@@ -820,16 +841,20 @@ fn meta_text(row: &Row, now: u64) -> String {
     if row.lines > 1 && row.hidden_lines == 0 {
         parts.push(t!("row.lines", n = row.lines));
     }
-    parts.push(if row.chars < 1000 {
-        t!("row.chars", n = row.chars)
+    parts.push(chars_text(row.chars));
+    parts.join("  ·  ")
+}
+
+fn chars_text(chars: usize) -> String {
+    if chars < 1000 {
+        t!("row.chars", n = chars)
     } else {
         // Séparateur décimal de la langue sur le nombre seul (pas sur « car. »).
         t!(
             "row.kchars",
-            n = crate::i18n::decimal(row.chars as f64 / 1000.0)
+            n = crate::i18n::decimal(chars as f64 / 1000.0)
         )
-    });
-    parts.join("  ·  ")
+    }
 }
 
 /// Texte complet (tronqué) affiché au survol d'un élément.

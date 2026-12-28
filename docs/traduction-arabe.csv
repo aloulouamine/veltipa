@@ -33,6 +33,8 @@ keys.paste,"Légende des raccourcis clavier en bas (un ou deux mots, très court
 keys.copy,"Légende des raccourcis clavier en bas (un ou deux mots, très court)",copy,copier,نسخ,,,
 keys.delete,"Légende des raccourcis clavier en bas (un ou deux mots, très court)",delete,supprimer,حذف,,,
 keys.close,"Légende des raccourcis clavier en bas (un ou deux mots, très court)",close,fermer,إغلاق,,,
+keys.preview,"Légende des raccourcis clavier en bas (un ou deux mots, très court) : ⌘Y ouvre le texte complet de l'élément",preview,aperçu,معاينة,,,
+keys.close_preview,"Légende des raccourcis clavier en bas quand le texte complet est ouvert (deux ou trois mots, très court)",close preview,fermer l'aperçu,إغلاق المعاينة,,,
 toast.hotkey_taken,Message bref affiché 2 à 5 s en bas de la fenêtre,⌘⇧Z already in use — perhaps by another app?,⌘⇧Z déjà utilisé — peut-être par une autre application ?,الاختصار ⌘⇧Z مستخدم بالفعل — ربما من تطبيق آخر؟,,,
 toast.clipboard_unavailable,Message bref affiché 2 à 5 s en bas de la fenêtre,Clipboard unavailable,Presse-papiers inaccessible,تعذّر الوصول إلى الحافظة,,,
 toast.copy_failed,Message bref affiché 2 à 5 s en bas de la fenêtre,Copy failed: {error},Échec de la copie : {error},تعذّر النسخ: {error},,,
@@ -72,6 +74,7 @@ row.more_other_lines,Pastille à côté du début d'un texte long (forme arabe p
 row.long_text,Pastille à côté du début d'un long paragraphe,long text,texte long,نص طويل,,,
 row.chars,"Ligne de l'historique (titre, infos sous le titre, info-bulle)",{n} chars,{n} car.,{n} حرف,,,
 row.kchars,"Ligne de l'historique (titre, infos sous le titre, info-bulle)",{n}k chars,{n} k car.,{n} ألف حرف,,,"{n} est un nombre décimal, ex. « 2.5 » → « 2.5 ألف حرف »"
+preview.title,Titre du panneau sous la liste qui montre tout le texte de l'élément sélectionné,Full text,Texte complet,النص الكامل,,,
 time.now,"Ancienneté d'un élément, sous son titre (très court : « il y a 5 min »)",just now,à l'instant,الآن,,,
 time.minutes,"Ancienneté d'un élément, sous son titre (très court : « il y a 5 min »)",{n} min ago,il y a {n} min,منذ {n} د,,,
 time.hours,"Ancienneté d'un élément, sous son titre (très court : « il y a 5 min »)",{n} h ago,il y a {n} h,منذ {n} س,,,

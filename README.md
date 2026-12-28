@@ -29,7 +29,7 @@ L'application s'appelle désormais **Veltipa**. Quittez l'ancienne application C
 - **Vos secrets restent secrets.** Les copies de 1Password, Bitwarden ou du trousseau sont ignorées. Les mots de passe copiés depuis une extension de navigateur sont repérés automatiquement. Ceux que vous choisissez de garder, comme vos images, sont chiffrés en AES-256 avec une clé rangée dans le trousseau macOS.
 - **Tout ce que vous copiez, pas seulement du texte.** Captures d'écran avec vignette et aperçu, fichiers du Finder (vidéos, PDF, dossiers), liens.
 - **Retrouvé en une frappe.** Recherche instantanée, sans tenir compte des accents ni de la casse, dans des milliers d'éléments.
-- **Les longs textes se reconnaissent d'un coup d'œil.** Un texte qui ne tient pas sur une ligne en montre une deuxième ; s'il en reste, une pastille l'indique : « +10 lignes », ou « texte long » quand c'est une ligne affichée qui est coupée.
+- **Les longs textes se reconnaissent d'un coup d'œil.** Un texte qui ne tient pas sur une ligne en montre une deuxième ; s'il en reste, une pastille l'indique : « +10 lignes », ou « texte long » quand c'est une ligne affichée qui est coupée. **⌘Y** ouvre le texte complet sous la liste, pour tout lire avant de coller.
 - **Vos modèles, toujours à portée de main.** Créez autant d'onglets nommés que nécessaire, épinglez une copie avec le bouton **+** de sa ligne ou saisissez un **Nouveau texte**. Les textes restent modifiables (bouton crayon) et conservent leurs retours à la ligne.
 - **Dans votre langue.** 11 langues, interface entièrement en miroir pour l'arabe, chinois, japonais et coréen avec les polices du système.
 - **Léger et discret.** Écrit en Rust : le presse-papiers n'est lu que lorsqu'il change et la base vit dans son propre thread.
@@ -85,9 +85,11 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 | **← / →** | Changer d'onglet, même pendant une recherche (sans boucler ; sens inversé en arabe) |
 | **⌥← / ⌥→**, **⌘← / ⌘→** | Déplacer le curseur dans la recherche |
 | **Entrée** ou clic | Coller l'élément dans l'app d'origine |
+| **⌘Y** | Ouvrir ou fermer sous la liste le texte complet de l'élément sélectionné (ou l'aperçu d'une image) ; il suit la sélection, et un mot de passe y reste masqué |
+| **Page préc. / Page suiv.** (**fn↑ / fn↓**) | Faire défiler le texte complet |
 | **⌘⌫** | Supprimer l'élément sélectionné ; dans un onglet épinglé, une recherche non vide est seulement effacée, et garder les touches enfoncées ne supprime rien de plus |
 | **⌘L** | Marquer ou démarquer un élément comme mot de passe (dans un onglet épinglé, seul un texte peut être marqué) |
-| **Échap** | Vider la recherche, puis masquer la fenêtre |
+| **Échap** | Fermer le texte complet, puis vider la recherche, puis masquer la fenêtre |
 
 ### Onglets épinglés
 
@@ -196,6 +198,7 @@ Les images de ce README sont composées à partir de ces captures : `python3 ci/
 | `src/login_item.rs` | Ouverture au démarrage (`SMAppService`) |
 | `src/app/mod.rs` | Interface egui : état, recherche, pied de page, raccourcis clavier |
 | `src/app/row.rs` | Lignes de la liste : aperçu, icône, vignette, actions |
+| `src/app/preview.rs` | Texte complet de l'élément sélectionné (⌘Y), mis en page par blocs visibles |
 | `src/app/tabs.rs` | Onglets épinglés, navigation gauche/droite, dialogues et éditeur de texte |
 | `src/app/settings_panel.rs` | Panneau Réglages (Général, Limites) |
 | `src/app/widgets.rs` | Composants (interrupteur, touches, texte bidirectionnel) |
