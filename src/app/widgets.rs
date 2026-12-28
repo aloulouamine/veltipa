@@ -452,11 +452,7 @@ pub(super) fn shortcut(ui: &mut Ui, key: &str, label: &str, p: &Palette) {
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(4.0)
         .inner_margin(Margin::symmetric(5, 1));
-    let text_width = |text, size| {
-        unbroken_line(ui, text, size, Color32::PLACEHOLDER)
-            .size()
-            .x
-    };
+    let text_width = |text, size| unbroken_line(ui, text, size, Color32::PLACEHOLDER).size().x;
     // Un point de marge pour les arrondis.
     let width = text_width(key, KEY_SIZE)
         + cap.total_margin().sum().x
