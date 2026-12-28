@@ -973,15 +973,15 @@ mod tests {
             meta: "1284 × 2778".into(),
             ..Default::default()
         };
-        let mut screen = Screen::new(NORMAL, &[image]);
+        let mut screen = Screen::new(NORMAL, &[]);
         let pixels = egui::ColorImage::filled([300, 650], Color32::RED);
         let texture = screen
             .ctx
             .load_texture("capture", pixels, Default::default());
-        screen
-            .app
-            .thumbs
-            .insert("capture".into(), Some(texture.clone()));
+        screen.app.thumbs.insert("capture".into(), Some(texture));
+        // Vignette déjà en cache : la première image dessinée ne la charge pas.
+        screen.app.history.lock_safe().push_item(image);
+        screen.settle();
         screen.toggle();
         let description = |screen: &Screen| {
             let row = screen.selected.expect("ligne sélectionnée");

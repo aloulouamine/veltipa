@@ -105,6 +105,11 @@ pub fn load_or_create_key() -> Result<Key, String> {
     use security_framework::passwords::{get_generic_password, set_generic_password};
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
+    // Les tests n'atteignent jamais le vrai trousseau : une clé créée par le programme
+    // de test bloquerait ensuite l'app sur une demande d'autorisation.
+    if cfg!(test) {
+        return Err("trousseau inaccessible pendant les tests".into());
+    }
     let lookup = match get_generic_password(SERVICE, ACCOUNT) {
         Ok(bytes) => Lookup::Found(bytes),
         Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Lookup::Missing,
