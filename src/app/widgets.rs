@@ -95,6 +95,80 @@ pub(super) fn single_line(
     )
 }
 
+/// Plus long préfixe qui tient sur une ligne, sans ellipse.
+///
+/// `consumed` est un indice d'octet dans `text`. Quand c'est possible, la coupure
+/// revient au dernier espace afin que la ligne suivante commence par un mot entier.
+pub(super) struct LinePrefix {
+    pub galley: Arc<egui::Galley>,
+    pub consumed: usize,
+}
+
+pub(super) fn line_prefix(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+) -> LinePrefix {
+    let layout = |s: &str| {
+        if needs_bidi(s) {
+            ui.painter().layout_job(bidi_job(s, size, color))
+        } else {
+            ui.painter()
+                .layout_no_wrap(s.to_owned(), FontId::proportional(size), color)
+        }
+    };
+    let full = layout(text);
+    if full.size().x <= max_width {
+        return LinePrefix {
+            galley: full,
+            consumed: text.len(),
+        };
+    }
+
+    let boundaries: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let (mut lo, mut hi) = (0, boundaries.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if layout(&text[..boundaries[mid]]).size().x <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let fitted = &text[..boundaries[lo]];
+    let word_end = fitted
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(i, _)| i)
+        .filter(|i| *i > 0);
+    let shown_end = word_end.unwrap_or(boundaries[lo]);
+    let mut consumed = if word_end.is_some() {
+        shown_end
+    } else {
+        boundaries[lo]
+    };
+    while consumed < text.len() {
+        let Some(c) = text[consumed..].chars().next() else {
+            break;
+        };
+        if !c.is_whitespace() {
+            break;
+        }
+        consumed += c.len_utf8();
+    }
+    LinePrefix {
+        galley: layout(text[..shown_end].trim_end()),
+        consumed,
+    }
+}
+
 /// Ligne horizontale dans le sens de lecture : de droite à gauche en arabe.
 pub(super) fn hstack<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
     if crate::i18n::is_rtl() {

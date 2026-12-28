@@ -64,6 +64,12 @@ row.missing,"Ligne de l'historique (titre, infos sous le titre, info-bulle)",not
 row.files_count,"Ligne de l'historique (titre, infos sous le titre, info-bulle)",{n} files,{n} fichiers,{n} ملفات,,,{n} ≥ 2 : accord du nom à vérifier (ملفان / ملفات / ملفًا)
 row.password,"Ligne de l'historique (titre, infos sous le titre, info-bulle)",password,mot de passe,كلمة سر,,,
 row.lines,"Ligne de l'historique (titre, infos sous le titre, info-bulle)",{n} lines,{n} lignes,{n} أسطر,,,{n} ≥ 2 : accord du nom à vérifier (سطران / أسطر / سطرًا)
+row.more_line,Pastille à côté du début d'un texte long,+1 line,+1 ligne,+1 سطر,,,
+row.more_lines,Pastille à côté du début d'un texte long (3 à 10 lignes en arabe),+{n} lines,+{n} lignes,+{n} أسطر,,,
+row.more_two_lines,Pastille à côté du début d'un texte long (exactement deux lignes en arabe),+2 lines,+2 lignes,+سطران,,,
+row.more_many_lines,Pastille à côté du début d'un texte long (11 lignes ou plus en arabe),+{n} lines,+{n} lignes,+{n} سطرًا,,,
+row.more_other_lines,Pastille à côté du début d'un texte long (forme arabe pour 100 et nombres similaires),+{n} lines,+{n} lignes,+{n} سطر,,,
+row.long_text,Pastille à côté du début d'un long paragraphe,long text,texte long,نص طويل,,,
 row.chars,"Ligne de l'historique (titre, infos sous le titre, info-bulle)",{n} chars,{n} car.,{n} حرف,,,
 row.kchars,"Ligne de l'historique (titre, infos sous le titre, info-bulle)",{n}k chars,{n} k car.,{n} ألف حرف,,,"{n} est un nombre décimal, ex. « 2.5 » → « 2.5 ألف حرف »"
 time.now,"Ancienneté d'un élément, sous son titre (très court : « il y a 5 min »)",just now,à l'instant,الآن,,,

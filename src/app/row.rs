@@ -1,6 +1,6 @@
 //! Lignes de la liste : calcul (aperçu, icône, statistiques) et dessin.
 
-use super::widgets::single_line;
+use super::widgets::{line_prefix, single_line};
 use crate::history::{self, History, ItemKind};
 use crate::logging::LockExt;
 use crate::media::{self, Variant};
@@ -12,8 +12,10 @@ use std::sync::{Mutex, Once};
 use unicode_normalization::UnicodeNormalization;
 
 const PREVIEW_CHARS: usize = 160;
+const LONG_LINE_CHARS: usize = 1_024;
 const TOOLTIP_CHARS: usize = 1_500;
 const ROW_HEIGHT: f32 = 54.0;
+const LONG_ROW_HEIGHT: f32 = 74.0;
 
 /// Nature du contenu, pour choisir l'icône de la ligne.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +76,12 @@ impl Kind {
 pub(super) struct Row {
     pub(super) index: usize,
     title: String,
+    /// Prochaine ligne non vide d'un texte multiligne.
+    second_line: Option<String>,
+    /// Nombre de lignes physiques après `second_line`.
+    hidden_lines: usize,
+    /// Le début borné d'une ligne unique a encore une suite.
+    title_has_more: bool,
     kind: Kind,
     copied_at: u64,
     lines: usize,
@@ -108,8 +116,15 @@ pub(super) fn row_ui(
     tab: Option<i64>,
     p: &Palette,
 ) -> RowAction {
+    // Pour éviter tout saut au survol, les trois actions restent réservées en permanence.
+    let reserved = if thumb.is_some() { 234.0 } else { 168.0 };
+    let max_w = (ui.available_width() - reserved).max(40.0);
+    let text_layout = layout_text(ui, row, max_w, p);
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), row_height(row)),
+        egui::vec2(
+            ui.available_width(),
+            row_height(row, text_layout.second.is_some()),
+        ),
         Sense::click(),
     );
     if selected && scroll_to_selected {
@@ -194,15 +209,48 @@ pub(super) fn row_ui(
 
     // Texte.
     let max_w = (inner.right() - 102.0 - text_x).max(40.0);
-    let title = single_line(ui, &row.title, 14.0, p.text, max_w);
+    debug_assert!((max_w - text_layout.max_width).abs() < 0.1);
+    let title = text_layout.first;
     let meta = single_line(ui, &meta_text(row, now), 11.5, p.text_faint, max_w);
-    let total_h = title.size().y + 3.0 + meta.size().y;
+    let second_h = text_layout
+        .second
+        .as_ref()
+        .map_or(0.0, |line| line.size().y + 1.0);
+    let total_h = title.size().y + second_h + 3.0 + meta.size().y;
     let top = rect.center().y - total_h / 2.0;
     let title_x = m.text_start(text_x, title.size().x);
     let meta_x = m.text_start(text_x, meta.size().x);
     painter.galley(egui::pos2(title_x, top), title.clone(), p.text);
+    if let Some(pill) = text_layout.pill {
+        let pill_rect = Rect::from_min_size(
+            egui::pos2(text_x + max_w - pill.size().x - 14.0, top),
+            egui::vec2(pill.size().x + 14.0, 18.0),
+        );
+        let pill_rect = m.rect(pill_rect);
+        painter.rect_filled(
+            pill_rect,
+            9.0,
+            if selected { p.surface } else { p.accent_soft },
+        );
+        painter.galley(
+            egui::pos2(
+                pill_rect.center().x - pill.size().x / 2.0,
+                pill_rect.center().y - pill.size().y / 2.0,
+            ),
+            pill,
+            p.accent_text,
+        );
+    }
+    if let Some(second) = text_layout.second {
+        let second_x = m.text_start(text_x, second.size().x);
+        painter.galley(
+            egui::pos2(second_x, top + title.size().y + 1.0),
+            second,
+            p.text_muted,
+        );
+    }
     painter.galley(
-        egui::pos2(meta_x, top + title.size().y + 3.0),
+        egui::pos2(meta_x, top + title.size().y + second_h + 3.0),
         meta,
         p.text_faint,
     );
@@ -375,24 +423,161 @@ impl Mirror {
     }
 }
 
-fn row_height(row: &Row) -> f32 {
+fn row_height(row: &Row, has_second_line: bool) -> f32 {
     if row.thumb.is_some() {
         ROW_HEIGHT + 20.0
+    } else if has_second_line {
+        LONG_ROW_HEIGHT
     } else {
         ROW_HEIGHT
+    }
+}
+
+struct TextLayout {
+    first: std::sync::Arc<egui::Galley>,
+    second: Option<std::sync::Arc<egui::Galley>>,
+    pill: Option<std::sync::Arc<egui::Galley>>,
+    max_width: f32,
+}
+
+fn layout_text(ui: &Ui, row: &Row, max_width: f32, p: &Palette) -> TextLayout {
+    let pill_text = if row.hidden_lines > 0 {
+        Some(more_lines_text(row.hidden_lines, crate::i18n::current()))
+    } else {
+        None
+    };
+    if let Some(second) = &row.second_line {
+        let pill = pill_text.map(|text| single_line(ui, &text, 12.0, p.accent_text, max_width));
+        let title_width = pill
+            .as_ref()
+            .map_or(max_width, |g| (max_width - g.size().x - 22.0).max(16.0));
+        return TextLayout {
+            first: single_line(ui, &row.title, 14.0, p.text, title_width),
+            second: Some(single_line(ui, second, 13.0, p.text_muted, max_width)),
+            pill,
+            max_width,
+        };
+    }
+
+    if row.sensitive || row.item_kind != ItemKind::Text {
+        return TextLayout {
+            first: single_line(ui, &row.title, 14.0, p.text, max_width),
+            second: None,
+            pill: None,
+            max_width,
+        };
+    }
+
+    // Une ligne unique ne devient haute que si elle ne tient réellement pas.
+    let full = line_prefix(ui, &row.title, 14.0, p.text, max_width);
+    if full.consumed == row.title.len() && !row.title_has_more {
+        return TextLayout {
+            first: full.galley,
+            second: None,
+            pill: None,
+            max_width,
+        };
+    }
+
+    let first_without_pill = full;
+    let rest_without_pill = &row.title[first_without_pill.consumed..];
+    let second_without_pill = line_prefix(ui, rest_without_pill, 13.0, p.text_muted, max_width);
+    let still_hidden = second_without_pill.consumed < rest_without_pill.len() || row.title_has_more;
+
+    if still_hidden {
+        let pill = single_line(ui, t!("row.long_text"), 12.0, p.accent_text, max_width);
+        let first_width = (max_width - pill.size().x - 22.0).max(16.0);
+        let first = line_prefix(ui, &row.title, 14.0, p.text, first_width);
+        let rest = &row.title[first.consumed..];
+        TextLayout {
+            first: first.galley,
+            second: Some(single_line(ui, rest, 13.0, p.text_muted, max_width)),
+            pill: Some(pill),
+            max_width,
+        }
+    } else {
+        TextLayout {
+            first: first_without_pill.galley,
+            second: Some(second_without_pill.galley),
+            pill: None,
+            max_width,
+        }
+    }
+}
+
+fn more_lines_text(n: usize, lang: crate::i18n::Lang) -> String {
+    match more_lines_form(n, lang) {
+        MoreLinesForm::One => t!("row.more_line").to_string(),
+        MoreLinesForm::Two => t!("row.more_two_lines").to_string(),
+        MoreLinesForm::Few => t!("row.more_lines", n = n),
+        MoreLinesForm::Many => t!("row.more_many_lines", n = n),
+        MoreLinesForm::Other => t!("row.more_other_lines", n = n),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum MoreLinesForm {
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+fn more_lines_form(n: usize, lang: crate::i18n::Lang) -> MoreLinesForm {
+    if n == 1 {
+        MoreLinesForm::One
+    } else if lang != crate::i18n::Lang::Ar {
+        MoreLinesForm::Few
+    } else if n == 2 {
+        MoreLinesForm::Two
+    } else if (3..=10).contains(&(n % 100)) {
+        MoreLinesForm::Few
+    } else if (11..=99).contains(&(n % 100)) {
+        MoreLinesForm::Many
+    } else {
+        MoreLinesForm::Other
     }
 }
 
 /// Ligne affichée pour un élément (aperçu, icône, statistiques, détails).
 pub(super) fn build_row(i: usize, it: &history::Item) -> Row {
     let stats = it.stats();
+    let text = it.text.trim();
+    let mut physical_lines = text.lines().enumerate();
+    let first_line = physical_lines
+        .next()
+        .map(|(_, line)| line.trim())
+        .unwrap_or("");
+    let second = physical_lines.find(|(_, line)| !line.trim().is_empty());
+    let (second_line, hidden_lines) = second.map_or((None, 0), |(index, line)| {
+        (
+            Some(history::preview(line, PREVIEW_CHARS)),
+            stats.lines.saturating_sub(index + 1),
+        )
+    });
+    let (text_title, title_has_more) = if stats.lines == 1 {
+        let title: String = first_line.chars().take(LONG_LINE_CHARS).collect();
+        (title, first_line.chars().nth(LONG_LINE_CHARS).is_some())
+    } else {
+        (history::preview(&it.text, PREVIEW_CHARS), false)
+    };
     let mut row = Row {
         index: i,
         title: if it.sensitive {
             "••••••••••••".to_string()
         } else {
-            history::preview(&it.text, PREVIEW_CHARS)
+            text_title
         },
+        second_line: (!it.sensitive && it.kind == ItemKind::Text)
+            .then_some(second_line)
+            .flatten(),
+        hidden_lines: if !it.sensitive && it.kind == ItemKind::Text {
+            hidden_lines
+        } else {
+            0
+        },
+        title_has_more: !it.sensitive && it.kind == ItemKind::Text && title_has_more,
         kind: if it.sensitive {
             Kind::Secret
         } else {
@@ -411,6 +596,9 @@ pub(super) fn build_row(i: usize, it: &history::Item) -> Row {
         ItemKind::Image => {
             row.kind = Kind::Image;
             row.title = t!("row.image").into();
+            row.second_line = None;
+            row.hidden_lines = 0;
+            row.title_has_more = false;
             row.thumb = Some(it.text.clone());
             row.detail = media::display_meta(&it.meta);
         }
@@ -433,6 +621,9 @@ pub(super) fn build_row(i: usize, it: &history::Item) -> Row {
             } else {
                 Kind::File
             };
+            row.second_line = None;
+            row.hidden_lines = 0;
+            row.title_has_more = false;
             let parent: String = paths
                 .first()
                 .and_then(|p| p.parent())
@@ -546,7 +737,7 @@ fn meta_text(row: &Row, now: u64) -> String {
         );
     }
     let mut parts = vec![history::relative_time(row.copied_at, now)];
-    if row.lines > 1 {
+    if row.lines > 1 && row.hidden_lines == 0 {
         parts.push(t!("row.lines", n = row.lines));
     }
     parts.push(if row.chars < 1000 {
@@ -582,6 +773,128 @@ mod tests {
 
     fn text_row(text: &str) -> Row {
         build_row(0, &Item::text(text, 0, false))
+    }
+
+    fn layout_summary(row: &Row, max_width: f32) -> (String, Option<String>, Option<String>) {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::current());
+        let mut summary = None;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let p = crate::theme::palette_ctx(ui.ctx());
+                let layout = layout_text(ui, row, max_width, &p);
+                summary = Some((
+                    layout.first.text().to_string(),
+                    layout.second.map(|g| g.text().to_string()),
+                    layout.pill.map(|g| g.text().to_string()),
+                ));
+            });
+            output.textures_delta.clear();
+        }
+        summary.unwrap()
+    }
+
+    #[test]
+    fn long_multiline_rows_show_the_next_non_empty_line_and_remaining_count() {
+        let first = text_row("Bonjour,\n\nPremier message\nsuite");
+        let second = text_row("Bonjour,\nDeuxième message\nsuite");
+        assert_eq!(first.title, second.title);
+        assert_eq!(first.second_line.as_deref(), Some("Premier message"));
+        assert_eq!(second.second_line.as_deref(), Some("Deuxième message"));
+        assert_eq!(first.hidden_lines, 1);
+        assert_eq!(second.hidden_lines, 1);
+        assert_eq!(layout_summary(&first, 280.0).2.as_deref(), Some("+1 ligne"));
+        assert!(!meta_text(&first, 0).contains("lignes"));
+    }
+
+    #[test]
+    fn exactly_two_lines_have_no_counter_but_keep_line_metadata() {
+        let row = text_row("première\nseconde");
+        assert_eq!(row.second_line.as_deref(), Some("seconde"));
+        assert_eq!(row.hidden_lines, 0);
+        assert!(layout_summary(&row, 280.0).2.is_none());
+        assert!(meta_text(&row, 0).contains("2 lignes"));
+    }
+
+    #[test]
+    fn one_long_line_continues_but_short_text_stays_compact() {
+        let long = text_row(
+            "La nouvelle version permet de ranger ses copies et de retrouver rapidement chaque élément dans son historique.",
+        );
+        let (_, second, pill) = layout_summary(&long, 90.0);
+        assert!(second.is_some());
+        assert_eq!(pill.as_deref(), Some("texte long"));
+
+        let short = text_row("texte court");
+        let (_, second, pill) = layout_summary(&short, 280.0);
+        assert!(second.is_none());
+        assert!(pill.is_none());
+    }
+
+    #[test]
+    fn multi_megabyte_text_keeps_only_bounded_row_previews() {
+        let text = "mot ".repeat(750_000);
+        let row = text_row(&text);
+        assert!(row.title_has_more);
+        assert_eq!(row.title.chars().count(), LONG_LINE_CHARS);
+        assert!(row.second_line.is_none());
+    }
+
+    #[test]
+    fn masked_password_never_gets_a_second_line_or_length_hint() {
+        let row = build_row(
+            0,
+            &Item::text("première ligne secrète\ndeuxième\nfin", 0, true),
+        );
+        assert_eq!(row.title, "••••••••••••");
+        assert!(row.second_line.is_none());
+        assert_eq!(row.hidden_lines, 0);
+        assert!(!row.title_has_more);
+        let (_, second, pill) = layout_summary(&row, 40.0);
+        assert!(second.is_none());
+        assert!(pill.is_none());
+    }
+
+    #[test]
+    fn counters_have_singular_plural_and_arabic_forms() {
+        use crate::i18n::Lang;
+        assert_eq!(more_lines_form(1, Lang::Fr), MoreLinesForm::One);
+        assert_eq!(more_lines_form(10, Lang::Fr), MoreLinesForm::Few);
+        assert_eq!(more_lines_form(1, Lang::Ar), MoreLinesForm::One);
+        assert_eq!(more_lines_form(2, Lang::Ar), MoreLinesForm::Two);
+        assert_eq!(more_lines_form(10, Lang::Ar), MoreLinesForm::Few);
+        assert_eq!(more_lines_form(11, Lang::Ar), MoreLinesForm::Many);
+        assert_eq!(more_lines_form(100, Lang::Ar), MoreLinesForm::Other);
+
+        let ar: serde_json::Value =
+            serde_json::from_str(include_str!("../../locales/ar.json")).unwrap();
+        assert_eq!(ar["row.more_line"], "+1 سطر");
+        assert_eq!(ar["row.more_two_lines"], "+سطران");
+        assert_eq!(ar["row.more_lines"], "+{n} أسطر");
+        assert_eq!(ar["row.more_many_lines"], "+{n} سطرًا");
+        assert_eq!(ar["row.more_other_lines"], "+{n} سطر");
+    }
+
+    #[test]
+    fn very_narrow_long_text_layout_remains_bounded() {
+        let row = text_row(
+            &"un paragraphe vraiment très long qui doit tenir dans une fenêtre étroite ".repeat(3),
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::Lang::Fr);
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let p = crate::theme::palette_ctx(ui.ctx());
+                // Fenêtre minimale (380) : 168 points sont réservés à l'icône,
+                // aux marges et aux actions.
+                let layout = layout_text(ui, &row, 212.0, &p);
+                assert!(layout.first.size().x <= 212.1);
+                assert!(layout.second.as_ref().is_some_and(|g| g.size().x <= 212.1));
+                assert!(layout.pill.is_some());
+                assert_eq!(row_height(&row, layout.second.is_some()), LONG_ROW_HEIGHT);
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -666,10 +979,7 @@ mod tests {
         let now = 10_000;
         let mut row = text_row("une\ndeux\ntrois");
         row.copied_at = now - 120;
-        assert_eq!(
-            meta_text(&row, now),
-            "il y a 2 min  ·  3 lignes  ·  14 car."
-        );
+        assert_eq!(meta_text(&row, now), "il y a 2 min  ·  14 car.");
         let long = text_row(&"x".repeat(2_500));
         assert_eq!(meta_text(&long, 0), "à l'instant  ·  2,5 k car.");
         let mut secret = build_row(0, &Item::text("secret", now, true));
