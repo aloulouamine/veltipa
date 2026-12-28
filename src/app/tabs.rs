@@ -180,6 +180,11 @@ impl CopyApp {
             });
         self.scroll_to_tab = false;
         if let Some(id) = self.selected_tab {
+            if self.preview.is_compact() {
+                self.locked_label(ui, id, p);
+                ui.add_space(4.0);
+                return (shown.inner_rect, selected_rect);
+            }
             hwrap(ui, |ui| {
                 if ghost_button(ui, t!("tabs.new_text"), p.accent, p).clicked() {
                     self.open_text_dialog(None);
@@ -454,10 +459,10 @@ impl CopyApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn app() -> CopyApp {
+    pub(in crate::app) fn app() -> CopyApp {
         let mut history = History::default();
         history.push("main searchable".into());
         history.tabs = vec![
@@ -491,6 +496,7 @@ mod tests {
             focus_dialog: false,
             scroll_to_tab: false,
             scroll_to_selected: false,
+            preview: Default::default(),
             settings: Settings::default(),
             thumbs: HashMap::new(),
             confirm_clear: false,
@@ -510,7 +516,7 @@ mod tests {
         }
     }
 
-    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    pub(in crate::app) fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
             key,
             physical_key: None,

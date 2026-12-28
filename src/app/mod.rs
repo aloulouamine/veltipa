@@ -1,10 +1,12 @@
 //! Interface egui : recherche, liste de l'historique, navigation clavier.
 //!
+//! - `preview` : panneau « Texte complet » de l'élément sélectionné (⌘Y) ;
 //! - `row` : calcul et dessin des lignes de la liste ;
 //! - `settings_panel` : panneau « Réglages » (onglets Général et Limites) ;
 //! - `tabs` : onglets épinglés et leurs dialogues ;
 //! - `widgets` : petits composants réutilisables.
 
+mod preview;
 mod row;
 mod settings_panel;
 mod tabs;
@@ -56,6 +58,7 @@ pub struct CopyApp {
     focus_dialog: bool,
     scroll_to_tab: bool,
     scroll_to_selected: bool,
+    preview: preview::Preview,
     settings: Settings,
     /// Vignettes chargées (empreinte → texture), `None` si illisible.
     thumbs: HashMap<String, Option<egui::TextureHandle>>,
@@ -147,6 +150,7 @@ impl CopyApp {
             focus_dialog: false,
             scroll_to_tab: true,
             scroll_to_selected: false,
+            preview: Default::default(),
             settings,
             thumbs: HashMap::new(),
             login_status: login_item::status(),
@@ -477,6 +481,14 @@ struct Pending {
 }
 
 impl eframe::App for CopyApp {
+    /// Appelée même quand la fenêtre est masquée (⌘H, réduction dans le Dock…) : elle se
+    /// rouvrira sans l'aperçu.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.preview.is_open() && ctx.input(|i| i.viewport().visible() == Some(false)) {
+            self.preview.close();
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.housekeeping(ctx);
@@ -490,6 +502,9 @@ impl eframe::App for CopyApp {
         }
 
         let mut pending = self.handle_keys(ctx, &rows);
+        let compact = self.preview_visible(&rows) && !self.settings_popup.open;
+        self.preview
+            .set_compact(compact, ctx.content_rect().height());
         let previous_tab = self.selected_tab;
         let previous_lang = i18n::current();
         self.header_ui(ui, ctx, &p, rows.len(), total);
@@ -497,11 +512,14 @@ impl eframe::App for CopyApp {
             pending = Pending::default();
         }
         let rows = self.rows();
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
         let total = self.history.lock_safe().tab_len(self.selected_tab);
-        self.footer_ui(ui, &p, total);
+        self.footer_ui(ui, &p, total, self.preview_visible(&rows));
+        self.preview_ui(ui, ctx, &p, &rows);
         self.list_ui(ui, ctx, &p, &rows, total, &mut pending);
         if i18n::current() != previous_lang {
             rows.iter().for_each(Row::forget_measures);
+            self.preview.forget_layout();
             self.all_rows = None;
             self.cache = None;
         }
@@ -554,6 +572,9 @@ impl CopyApp {
         if std::mem::take(&mut self.open_settings_on_start) {
             self.settings_popup.open = true;
         }
+        if platform::take_window_opened(ctx) {
+            self.preview.close();
+        }
         // Fermer la fenêtre = la masquer ; l'application reste dans la barre des menus.
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -561,11 +582,12 @@ impl CopyApp {
         }
     }
 
-    /// Navigation clavier : ↑↓, entrée, ⌘⌫, ⌘L, échap.
+    /// Navigation clavier : ↑↓, entrée, ⌘⌫, ⌘L, ⌘Y, échap.
     fn handle_keys(&mut self, ctx: &egui::Context, rows: &[Row]) -> Pending {
         if self.keys_owned_by_panel() {
             return Pending::default();
         }
+        self.handle_preview_keys(ctx, rows);
         let (up, down, enter, esc, delete, fresh_delete, mark) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowUp),
@@ -596,7 +618,9 @@ impl CopyApp {
             self.scroll_to_selected = true;
         }
         if esc {
-            if self.query.is_empty() {
+            if self.preview_visible(rows) {
+                self.preview.close();
+            } else if self.query.is_empty() {
                 platform::hide_window(ctx);
             } else {
                 self.query.clear();
@@ -610,6 +634,74 @@ impl CopyApp {
             }),
             toggle: current.filter(|_| mark),
             ..Default::default()
+        }
+    }
+
+    /// ⌘Y ouvre ou ferme l'aperçu, ⇞ et ⇟ le font défiler. Ces touches sont retirées avant
+    /// le champ de recherche, où egui prendrait ⌘Y pour « rétablir ».
+    fn handle_preview_keys(&mut self, ctx: &egui::Context, rows: &[Row]) {
+        let mut toggle = false;
+        let mut pages = 0.0;
+        let visible = self.preview_visible(rows);
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                match key {
+                    egui::Key::Y if modifiers.command && !modifiers.shift && !modifiers.alt => {
+                        toggle ^= !repeat;
+                    }
+                    egui::Key::PageUp if visible && modifiers.is_none() => pages -= 1.0,
+                    egui::Key::PageDown if visible && modifiers.is_none() => pages += 1.0,
+                    _ => return true,
+                }
+                false
+            });
+        });
+        if pages != 0.0 {
+            self.preview.scroll_pages(pages);
+        }
+        if toggle && !rows.is_empty() {
+            self.preview.toggle();
+            self.scroll_to_selected = true;
+        }
+    }
+
+    /// Sans élément à montrer, le panneau ouvert reste caché.
+    fn preview_visible(&self, rows: &[Row]) -> bool {
+        self.preview.is_open() && !rows.is_empty()
+    }
+
+    fn preview_ui(&mut self, root: &mut Ui, ctx: &egui::Context, p: &Palette, rows: &[Row]) {
+        if !self.preview_visible(rows) {
+            return;
+        }
+        let row = &rows[self.selected];
+        self.load_thumb(ctx, row);
+        let thumb = row
+            .thumb
+            .as_ref()
+            .and_then(|hash| self.thumbs.get(hash))
+            .and_then(|t| t.as_ref());
+        self.scroll_to_selected |=
+            self.preview
+                .ui(root, row, thumb, &self.history, self.selected_tab, p);
+    }
+
+    /// Vignette d'une image : chargée une fois, puis gardée en cache.
+    fn load_thumb(&mut self, ctx: &egui::Context, row: &Row) {
+        if let Some(hash) = row.thumb.as_ref().filter(|h| !self.thumbs.contains_key(*h)) {
+            if let Some(tex) = load_thumbnail(ctx, hash, self.selected_tab.is_some()) {
+                self.thumbs.insert(hash.clone(), tex);
+            }
         }
     }
 
@@ -702,7 +794,7 @@ impl CopyApp {
     }
 
     /// Pied de page : pause, réglages, effacement, rappel des raccourcis.
-    fn footer_ui(&mut self, root: &mut Ui, p: &Palette, total: usize) {
+    fn footer_ui(&mut self, root: &mut Ui, p: &Palette, total: usize, preview: bool) {
         egui::Panel::bottom("footer")
             .show_separator_line(false)
             .frame(Frame::NONE.fill(p.bg).inner_margin(Margin {
@@ -715,6 +807,10 @@ impl CopyApp {
                 let r = ui.clip_rect();
                 ui.painter()
                     .hline(r.x_range(), r.top(), Stroke::new(1.0_f32, p.border));
+                if self.preview.is_compact() {
+                    self.shortcuts_ui(ui, p, preview);
+                    return;
+                }
                 hstack(ui, |ui| {
                     let mut paused = self.shared.paused.load(Ordering::Relaxed);
                     if toggle(ui, &mut paused, t!("footer.pause"), p)
@@ -728,7 +824,7 @@ impl CopyApp {
                     });
                 });
                 ui.add_space(6.0);
-                self.shortcuts_ui(ui, p);
+                self.shortcuts_ui(ui, p, preview);
             });
     }
 
@@ -774,7 +870,8 @@ impl CopyApp {
         self.settings_popup = state;
     }
 
-    fn shortcuts_ui(&self, ui: &mut Ui, p: &Palette) {
+    /// L'aperçu ouvert n'a que ses deux touches : la place va au texte.
+    fn shortcuts_ui(&self, ui: &mut Ui, p: &Palette, preview: bool) {
         hwrap(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             let enter = if self.settings.auto_paste {
@@ -782,14 +879,18 @@ impl CopyApp {
             } else {
                 t!("keys.copy")
             };
-            for (key, label) in [
+            let while_reading = [("⌘Y", t!("keys.close_preview")), (t!("keys.enter"), enter)];
+            let all = [
                 ("⌘⇧Z", t!("keys.open")),
                 ("↑↓", t!("keys.navigate")),
                 ("←→", t!("tabs.navigate")),
                 (t!("keys.enter"), enter),
+                ("⌘Y", t!("keys.preview")),
                 ("⌘⌫", t!("keys.delete")),
                 ("esc", t!("keys.close")),
-            ] {
+            ];
+            let shown = if preview { &while_reading[..] } else { &all };
+            for &(key, label) in shown {
                 kbd(ui, key, p);
                 ui.label(wt(label, 11.5, p.text_faint));
                 ui.add_space(6.0);
@@ -821,17 +922,8 @@ impl CopyApp {
                     empty_state(ui, total == 0, &self.query, p);
                     return;
                 }
-                // Vignettes : chargées une fois, puis gardées en cache.
                 for row in rows {
-                    if let Some(hash) = &row.thumb {
-                        if !self.thumbs.contains_key(hash) {
-                            if let Some(tex) =
-                                load_thumbnail(ctx, hash, self.selected_tab.is_some())
-                            {
-                                self.thumbs.insert(hash.clone(), tex);
-                            }
-                        }
-                    }
+                    self.load_thumb(ctx, row);
                 }
                 let now = history::now_secs();
                 let mut clicked: Option<(usize, usize)> = None;

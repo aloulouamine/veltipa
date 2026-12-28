@@ -479,6 +479,7 @@ mod tests {
             query: String::new(),
             selected: 0,
             scroll_to_selected: false,
+            preview: Default::default(),
             settings: settings::Settings::default(),
             thumbs: Default::default(),
             confirm_clear: false,
@@ -534,7 +535,7 @@ mod tests {
                 };
                 let mut out = ctx.run_ui(input, |ui| {
                     let p = theme::palette_ctx(ui.ctx());
-                    app.footer_ui(ui, &p, 0);
+                    app.footer_ui(ui, &p, 0, false);
                 });
                 out.textures_delta.clear();
                 out.shapes

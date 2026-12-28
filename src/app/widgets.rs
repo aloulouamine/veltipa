@@ -7,6 +7,7 @@ use eframe::egui::{
     self, text::LayoutJob, text::TextWrapping, Color32, CornerRadius, FontFamily, FontId, Frame,
     Margin, RichText, Sense, Stroke, Ui, WidgetText,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Famille de polices où la police arabe passe en premier (voir `theme`) : un mot arabe,
@@ -147,19 +148,40 @@ pub(super) fn line_prefix(ui: &Ui, text: &str, size: f32, max_width: f32) -> Lin
     }
 }
 
-/// Dernière coupure permise dans `text[..=fitted]`, ou `fitted` s'il n'y en a aucune.
-fn line_break(text: &str, fitted: usize) -> usize {
-    text[..fitted]
-        .char_indices()
-        .rev()
-        .map(|(i, prev)| (i + prev.len_utf8(), prev))
-        .find(|&(end, prev)| {
-            text[end..]
-                .chars()
-                .next()
-                .is_some_and(|next| can_break_between(prev, next))
-        })
-        .map_or(fitted, |(end, _)| end)
+/// Dernière coupure permise dans `text[..=fitted]`. S'il n'y en a aucune, la dernière qui
+/// ne touche pas une espace insécable, ou `fitted` à défaut.
+pub(super) fn line_break(text: &str, fitted: usize) -> usize {
+    let last_break = |allowed: fn(char, char) -> bool| {
+        text[..fitted]
+            .char_indices()
+            .rev()
+            .map(|(i, prev)| (i + prev.len_utf8(), prev))
+            .find(|&(end, prev)| {
+                text[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|next| allowed(prev, next))
+            })
+            .map(|(end, _)| end)
+    };
+    last_break(can_break_between)
+        .or_else(|| last_break(|prev, next| !is_no_break_space(prev) && !is_no_break_space(next)))
+        .unwrap_or(fitted)
+}
+
+/// Espaces insécables : normale, fine (« 10 000 ») et de la largeur d'un chiffre.
+fn is_no_break_space(c: char) -> bool {
+    matches!(c, '\u{A0}' | '\u{202F}' | '\u{2007}')
+}
+
+/// Texte à couper par egui, qui ne connaît que l'espace insécable U+00A0 et couperait
+/// les lignes sur les deux autres.
+fn with_known_no_break_spaces(text: &str) -> Cow<'_, str> {
+    if text.contains(['\u{202F}', '\u{2007}']) {
+        text.replace(['\u{202F}', '\u{2007}'], "\u{A0}").into()
+    } else {
+        text.into()
+    }
 }
 
 /// Coupure permise autour d'un espace ou d'un caractère chinois ou japonais, sauf avant
@@ -167,6 +189,12 @@ fn line_break(text: &str, fitted: usize) -> usize {
 fn can_break_between(prev: char, next: char) -> bool {
     const NOT_AT_START: &str = "、。，．・：；？！!?,.:;)]}）］｝〕〉》」』】〗〙”’…‥ー々〻゛゜ヽヾゝゞぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ\u{3099}\u{309A}\u{FE0F}";
     const NOT_AT_END: &str = "([{（［｛〔〈《「『【〖〘“‘";
+    if is_no_break_space(prev) {
+        return false;
+    }
+    if is_no_break_space(next) {
+        return prev.is_whitespace();
+    }
     prev.is_whitespace()
         || next.is_whitespace()
         || ((is_chinese_or_japanese(prev) || is_chinese_or_japanese(next))
@@ -283,6 +311,7 @@ pub(super) fn caption(ui: &mut Ui, text: &str, p: &Palette) {
 /// pose, de gauche à droite, et la fin de la phrase se retrouverait en haut.
 pub(super) fn paragraph(ui: &mut Ui, text: &str, size: f32, color: Color32) {
     if !needs_bidi(text) {
+        let text = with_known_no_break_spaces(text);
         ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).wrap());
         return;
     }
@@ -296,6 +325,88 @@ pub(super) fn paragraph(ui: &mut Ui, text: &str, size: f32, color: Color32) {
             ui.add(egui::Label::new(wt(&line, size, color)).wrap_mode(egui::TextWrapMode::Extend));
         }
     });
+}
+
+/// Texte quelconque à lire en entier : ses retours à la ligne et ses espaces sont gardés,
+/// et un mot trop long est coupé. Les compositions se posent l'une sous l'autre, à
+/// partir du bord droit dans une interface de droite à gauche.
+///
+/// Une ligne avec de l'arabe est coupée ici, dans l'ordre logique (voir `paragraph`).
+pub(super) fn wrapped_jobs(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    width: f32,
+) -> Vec<LayoutJob> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    let text = with_known_no_break_spaces(text).replace("\r\n", "\n");
+    let text = text.replace('\r', "\n");
+    let mut jobs = Vec::new();
+    let mut plain: Option<String> = None;
+    let finish = |plain: &mut Option<String>, jobs: &mut Vec<LayoutJob>| {
+        if let Some(text) = plain.take() {
+            jobs.push(LayoutJob::simple(
+                text,
+                FontId::proportional(size),
+                color,
+                width,
+            ));
+        }
+    };
+    for line in text.split('\n') {
+        if !needs_bidi(line) {
+            match &mut plain {
+                Some(plain) => {
+                    plain.push('\n');
+                    plain.push_str(line);
+                }
+                None => plain = Some(line.to_owned()),
+            }
+            continue;
+        }
+        finish(&mut plain, &mut jobs);
+        let rtl_base = i18n::is_rtl() || i18n::starts_rtl(line);
+        let mut rest = line;
+        while !rest.is_empty() {
+            let cut = bounded_line_prefix(ui, rest, size, width);
+            let shown = &rest[..cut.shown];
+            jobs.push(bidi_job_with_base(shown, size, color, rtl_base));
+            rest = &rest[cut.consumed..];
+        }
+    }
+    finish(&mut plain, &mut jobs);
+    jobs.into_iter()
+        .map(|mut job| {
+            if i18n::is_rtl() {
+                job.halign = egui::Align::Max;
+            }
+            job
+        })
+        .collect()
+}
+
+/// Comme `line_prefix`, sans mesurer tout un long texte pour en tirer une seule ligne, et
+/// en avançant toujours d'au moins un caractère.
+fn bounded_line_prefix(ui: &Ui, text: &str, size: f32, max_width: f32) -> LinePrefix {
+    let mut chars = 128;
+    loop {
+        let end = text.char_indices().nth(chars).map_or(text.len(), |c| c.0);
+        let cut = line_prefix(ui, &text[..end], size, max_width);
+        if cut.consumed == end && end < text.len() {
+            chars *= 2;
+            continue;
+        }
+        if cut.consumed == 0 {
+            let first = text.chars().next().map_or(0, char::len_utf8);
+            return LinePrefix {
+                shown: first,
+                consumed: first,
+            };
+        }
+        return cut;
+    }
 }
 
 /// Coupe un texte en lignes, dans l'ordre logique, aux espaces, sans dépasser
@@ -424,6 +535,60 @@ mod tests {
         assert_eq!(cut_at_width_of(text, "aaa bbb "), ("aaa bbb", "ccc"));
         assert_eq!(cut_at_width_of(text, "aaa bb"), ("aaa", "bbb ccc"));
         assert_eq!(cut_at_width_of("aaaaaa", "aaa"), ("aaa", "aaa"));
+    }
+
+    #[test]
+    fn lines_never_break_at_a_no_break_space() {
+        for space in ['\u{A0}', '\u{202F}', '\u{2007}'] {
+            let text = format!("prix 10{space}000 euros");
+            for fitted in ["prix 10", &format!("prix 10{space}"), "prix 10 0"] {
+                let rest = format!("10{space}000 euros");
+                assert_eq!(cut_at_width_of(&text, fitted), ("prix", rest.as_str()));
+            }
+            // Mot plus long que la ligne : coupé ailleurs qu'à l'espace insécable.
+            let word = format!("abc{space}def");
+            let (shown, _) = cut_at_width_of(&word, &format!("abc{space}"));
+            assert_eq!(shown, "ab", "{space:?}");
+            // Et de même quand egui coupe les lignes.
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx, crate::i18n::Lang::Fr);
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let width = unbroken_line(ui, "prix 10 00", 14.0, Color32::PLACEHOLDER)
+                    .size()
+                    .x;
+                let jobs = wrapped_jobs(ui, &text, 14.0, Color32::PLACEHOLDER, width);
+                let galley = ui.fonts_mut(|f| f.layout_job(jobs[0].clone()));
+                let first: String = galley.rows[0].glyphs.iter().map(|g| g.chr).collect();
+                assert_eq!(first.trim_end(), "prix", "{space:?}");
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn mixed_direction_text_is_wrapped_without_losing_anything() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx, crate::i18n::Lang::Ar);
+        let long_word = "x".repeat(300);
+        let text = format!("  latin\r\nمرحبا بكم في الحافظة {long_word} نهاية\n\nfin\n");
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let jobs = wrapped_jobs(ui, &text, 13.0, Color32::PLACEHOLDER, 150.0);
+            let mut shown = String::new();
+            for job in &jobs {
+                let galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
+                assert!(galley.size().x <= 150.5, "{:?}", galley.text());
+                shown.push_str(&job.text);
+            }
+            assert_eq!(jobs[0].text, "  latin", "retrait gardé, sans « \\r »");
+            assert_eq!(jobs.last().unwrap().text, "\nfin", "ligne vide gardée");
+            let letters = |s: &str| {
+                let mut c: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+                c.sort_unstable();
+                c
+            };
+            assert_eq!(letters(&shown), letters(&text));
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

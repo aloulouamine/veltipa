@@ -199,7 +199,20 @@ pub fn hide_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
 }
 
+const WINDOW_OPENED: &str = "window_opened";
+
+/// Vrai une seule fois après chaque demande d'affichage de la fenêtre.
+pub fn take_window_opened(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(WINDOW_OPENED)))
+        .is_some()
+}
+
+fn mark_window_opened(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(WINDOW_OPENED), true));
+}
+
 pub fn show_window(ctx: &egui::Context) {
+    mark_window_opened(ctx);
     // Retenir où l'on travaillait, pour y coller l'élément choisi.
     crate::paste::remember_frontmost();
     #[cfg(target_os = "macos")]
@@ -224,6 +237,7 @@ pub fn toggle_window(ctx: &egui::Context) {
 /// Comme `show_window`, mais utilisable hors du thread principal (ex. socket
 /// d'instance unique), sans déplacer la fenêtre.
 pub fn show_window_from_any_thread(ctx: &egui::Context) {
+    mark_window_opened(ctx);
     crate::paste::remember_frontmost();
     #[cfg(target_os = "macos")]
     imp::bring_to_front_from_any_thread();
