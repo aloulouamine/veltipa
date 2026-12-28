@@ -40,6 +40,8 @@ pub(super) struct Preview {
     /// `offset` a été changé ici, et non par la molette ou la barre de défilement.
     offset_changed: bool,
     view_height: f32,
+    /// Hauteur de l'image ou du message, à la dernière image dessinée.
+    other_height: f32,
     /// Hauteur partagée avec la liste, pour suivre la taille de la fenêtre.
     space: f32,
 }
@@ -97,6 +99,9 @@ impl Preview {
     }
 
     fn content_height(&self) -> f32 {
+        if self.blocks.is_empty() {
+            return self.other_height;
+        }
         2.0 * MARGIN_Y + self.blocks.iter().map(|b| b.height).sum::<f32>()
     }
 
@@ -150,11 +155,7 @@ impl Preview {
                 self.set_text(String::new());
                 return false;
             };
-            let text = if item.kind == ItemKind::Text {
-                item.text.clone()
-            } else {
-                row::tooltip_text(item)
-            };
+            let text = item.text.clone();
             drop(h);
             // Même texte dans des onglets relus de la base : garder la position.
             if self.shown.is_some() && text == self.text {
@@ -216,6 +217,7 @@ impl Preview {
             }
         });
         self.offset = out.state.clamped_offset().y;
+        self.other_height = out.content_size.y;
     }
 
     /// Met en page les blocs visibles à la position actuelle.
@@ -874,16 +876,77 @@ mod tests {
         }
     }
 
-    #[test]
-    fn files_show_the_tooltip_text() {
-        let files = Item {
-            text: "/nulle-part/a.mov\n/nulle-part/b.m4a".into(),
+    fn files(paths: &str) -> Item {
+        Item {
+            text: paths.into(),
             kind: ItemKind::Files,
             ..Default::default()
-        };
-        let mut screen = Screen::new(NORMAL, std::slice::from_ref(&files));
+        }
+    }
+
+    #[test]
+    fn files_show_every_path_even_in_a_long_list() {
+        let mut screen = Screen::new(NORMAL, &[files("/nulle-part/a.mov\n/nulle-part/b.m4a")]);
         screen.toggle();
-        assert!(screen.rect_of(&row::tooltip_text(&files)).is_some());
+        assert!(screen
+            .rect_of("/nulle-part/a.mov\n/nulle-part/b.m4a")
+            .is_some());
+
+        let mut paths: String = (0..100)
+            .map(|n| format!("/nulle-part/dossier/fichier {n}.mov\n"))
+            .collect();
+        paths += "/nulle-part/dossier/dernier.m4a";
+        assert!(paths.len() > 1_500);
+        let mut screen = Screen::new(NORMAL, &[files(&paths)]);
+        screen.toggle();
+        for _ in 0..20 {
+            screen.plain(Key::PageDown);
+        }
+        let (_, shown) = screen
+            .texts
+            .iter()
+            .find(|(t, _)| t.ends_with("/nulle-part/dossier/dernier.m4a"))
+            .expect("dernier chemin");
+        let footer = screen.rect_of("fermer l'aperçu").unwrap();
+        assert!(shown.bottom() < footer.top() - MARGIN_Y, "fin du texte");
+    }
+
+    #[test]
+    fn page_keys_reach_the_end_of_a_tall_image() {
+        let image = Item {
+            text: "capture".into(),
+            kind: ItemKind::Image,
+            meta: "1284 × 2778".into(),
+            ..Default::default()
+        };
+        let mut screen = Screen::new(NORMAL, &[image]);
+        let pixels = egui::ColorImage::filled([300, 650], Color32::RED);
+        let texture = screen
+            .ctx
+            .load_texture("capture", pixels, Default::default());
+        screen
+            .app
+            .thumbs
+            .insert("capture".into(), Some(texture.clone()));
+        screen.toggle();
+        let description = |screen: &Screen| {
+            let row = screen.selected.expect("ligne sélectionnée");
+            screen
+                .texts
+                .iter()
+                .find(|(t, r)| t.contains("1284 × 2778") && r.top() >= row.bottom())
+                .map(|t| t.1)
+        };
+        assert!(description(&screen).is_none(), "plus haute que le panneau");
+        for _ in 0..3 {
+            screen.plain(Key::PageDown);
+        }
+        let shown = description(&screen).expect("description sous l'image");
+        assert!(shown.height() > 10.0, "{shown:?}");
+        for _ in 0..3 {
+            screen.plain(Key::PageUp);
+        }
+        assert!(description(&screen).is_none(), "retour en haut");
     }
 
     #[test]

@@ -860,15 +860,15 @@ fn chars_text(chars: usize) -> String {
 /// Texte complet (tronqué) affiché au survol d'un élément.
 fn tooltip(history: &Mutex<History>, tab: Option<i64>, index: usize) -> String {
     let h = history.lock_safe();
-    h.tab_item(tab, index).map(tooltip_text).unwrap_or_default()
-}
-
-pub(super) fn tooltip_text(it: &history::Item) -> String {
-    let mut s: String = it.text.chars().take(TOOLTIP_CHARS).collect();
-    if it.text.chars().nth(TOOLTIP_CHARS).is_some() {
-        s.push_str("\n…");
-    }
-    s
+    h.tab_item(tab, index)
+        .map(|it| {
+            let mut s: String = it.text.chars().take(TOOLTIP_CHARS).collect();
+            if it.text.chars().nth(TOOLTIP_CHARS).is_some() {
+                s.push_str("\n…");
+            }
+            s
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
