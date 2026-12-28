@@ -1,6 +1,6 @@
 //! Lignes de la liste : calcul (aperçu, icône, statistiques) et dessin.
 
-use super::widgets::single_line;
+use super::widgets::{line_prefix, single_line, unbroken_line, LinePrefix};
 use crate::history::{self, History, ItemKind};
 use crate::logging::LockExt;
 use crate::media::{self, Variant};
@@ -8,12 +8,19 @@ use crate::theme::Palette;
 use crate::{icons, keychain};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::collections::HashSet;
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 use unicode_normalization::UnicodeNormalization;
 
 const PREVIEW_CHARS: usize = 160;
+const LONG_LINE_CHARS: usize = 1_024;
 const TOOLTIP_CHARS: usize = 1_500;
 const ROW_HEIGHT: f32 = 54.0;
+const LONG_ROW_HEIGHT: f32 = 74.0;
+const TITLE_SIZE: f32 = 14.0;
+const SECOND_SIZE: f32 = 13.0;
+const PILL_GAP: f32 = 8.0;
+const PILL_PADDING: f32 = 14.0;
+const MIN_TITLE_WIDTH: f32 = 16.0;
 
 /// Nature du contenu, pour choisir l'icône de la ligne.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +81,12 @@ impl Kind {
 pub(super) struct Row {
     pub(super) index: usize,
     title: String,
+    /// Prochaine ligne non vide d'un texte multiligne.
+    second_line: Option<String>,
+    /// Nombre de lignes physiques après `second_line`.
+    hidden_lines: usize,
+    /// L'aperçu borné d'une ligne affichée a encore une suite.
+    has_more: bool,
     kind: Kind,
     copied_at: u64,
     lines: usize,
@@ -84,6 +97,39 @@ pub(super) struct Row {
     pub(super) thumb: Option<String>,
     /// Description propre aux images / fichiers.
     detail: String,
+    /// Mesures du texte, partagées entre la liste complète et la liste filtrée.
+    measures: Arc<Mutex<Measures>>,
+}
+
+/// Ce dont dépend la largeur d'un texte à l'écran.
+#[derive(Clone, Copy, PartialEq)]
+struct TextKey {
+    lang: crate::i18n::Lang,
+    pixels_per_point: f32,
+}
+
+impl TextKey {
+    fn current(ui: &Ui) -> Self {
+        Self {
+            lang: crate::i18n::current(),
+            pixels_per_point: ui.pixels_per_point(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Measures {
+    title_width: Option<(TextKey, f32)>,
+    split: Option<(TextKey, f32, TextSplit)>,
+}
+
+/// Répartition du texte d'une ligne pour une largeur donnée.
+#[derive(Clone, Copy)]
+struct TextSplit {
+    /// Coupure d'une ligne unique qui continue sur la seconde.
+    wrap: Option<LinePrefix>,
+    /// Une ligne affichée est coupée sans qu'aucune autre ligne ne soit cachée.
+    long_text: bool,
 }
 
 pub(super) enum RowAction {
@@ -108,10 +154,12 @@ pub(super) fn row_ui(
     tab: Option<i64>,
     p: &Palette,
 ) -> RowAction {
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), row_height(row)),
-        Sense::click(),
-    );
+    // Pour éviter tout saut au survol, les trois actions restent réservées en permanence.
+    let reserved = if thumb.is_some() { 234.0 } else { 168.0 };
+    let max_w = (ui.available_width() - reserved).max(40.0);
+    let height = row_height(row, has_second_line(ui, row, max_w));
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
     if selected && scroll_to_selected {
         resp.scroll_to_me(None);
     }
@@ -193,16 +241,44 @@ pub(super) fn row_ui(
     };
 
     // Texte.
-    let max_w = (inner.right() - 102.0 - text_x).max(40.0);
-    let title = single_line(ui, &row.title, 14.0, p.text, max_w);
+    let text_layout = layout_text(ui, row, max_w, p);
+    let title = text_layout.first;
     let meta = single_line(ui, &meta_text(row, now), 11.5, p.text_faint, max_w);
-    let total_h = title.size().y + 3.0 + meta.size().y;
+    let second_h = text_layout
+        .second
+        .as_ref()
+        .map_or(0.0, |line| line.size().y + 1.0);
+    let total_h = title.size().y + second_h + 3.0 + meta.size().y;
     let top = rect.center().y - total_h / 2.0;
     let title_x = m.text_start(text_x, title.size().x);
     let meta_x = m.text_start(text_x, meta.size().x);
     painter.galley(egui::pos2(title_x, top), title.clone(), p.text);
+    if let Some(pill) = text_layout.pill {
+        let pill_rect = pill_rect(m, egui::pos2(text_x, top), title.size().x, pill.size().x);
+        painter.rect_filled(
+            pill_rect,
+            9.0,
+            if selected { p.surface } else { p.accent_soft },
+        );
+        painter.galley(
+            egui::pos2(
+                pill_rect.center().x - pill.size().x / 2.0,
+                pill_rect.center().y - pill.size().y / 2.0,
+            ),
+            pill,
+            p.accent_text,
+        );
+    }
+    if let Some(second) = text_layout.second {
+        let second_x = m.text_start(text_x, second.size().x);
+        painter.galley(
+            egui::pos2(second_x, top + title.size().y + 1.0),
+            second,
+            p.text_muted,
+        );
+    }
     painter.galley(
-        egui::pos2(meta_x, top + title.size().y + 3.0),
+        egui::pos2(meta_x, top + title.size().y + second_h + 3.0),
         meta,
         p.text_faint,
     );
@@ -375,24 +451,205 @@ impl Mirror {
     }
 }
 
-fn row_height(row: &Row) -> f32 {
+fn row_height(row: &Row, has_second_line: bool) -> f32 {
     if row.thumb.is_some() {
         ROW_HEIGHT + 20.0
+    } else if has_second_line {
+        LONG_ROW_HEIGHT
     } else {
         ROW_HEIGHT
+    }
+}
+
+/// Pastille placée juste après le dernier caractère visible de la première ligne.
+fn pill_rect(m: Mirror, text_start: egui::Pos2, title_width: f32, label_width: f32) -> Rect {
+    m.rect(Rect::from_min_size(
+        egui::pos2(text_start.x + title_width + PILL_GAP, text_start.y),
+        egui::vec2(label_width + PILL_PADDING, 18.0),
+    ))
+}
+
+fn pill_label(ui: &Ui, text: &str, color: Color32, max_width: f32) -> Arc<egui::Galley> {
+    let label_width = max_width - PILL_GAP - PILL_PADDING - MIN_TITLE_WIDTH;
+    single_line(ui, text, 12.0, color, label_width.max(0.0))
+}
+
+fn width_beside_pill(max_width: f32, pill: &egui::Galley) -> f32 {
+    (max_width - pill.size().x - PILL_GAP - PILL_PADDING).max(MIN_TITLE_WIDTH)
+}
+
+fn natural_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    unbroken_line(ui, text, size, Color32::PLACEHOLDER).size().x
+}
+
+fn title_width(ui: &Ui, row: &Row) -> f32 {
+    let key = TextKey::current(ui);
+    let cached = row.measures.lock_safe().title_width;
+    if let Some((_, width)) = cached.filter(|(k, _)| *k == key) {
+        return width;
+    }
+    let width = natural_width(ui, &row.title, TITLE_SIZE);
+    row.measures.lock_safe().title_width = Some((key, width));
+    width
+}
+
+/// Une ligne unique ne devient haute que si elle ne tient réellement pas.
+fn has_second_line(ui: &Ui, row: &Row, max_width: f32) -> bool {
+    if row.second_line.is_some() {
+        return true;
+    }
+    if row.sensitive || row.item_kind != ItemKind::Text {
+        return false;
+    }
+    row.has_more || title_width(ui, row) > max_width
+}
+
+fn text_split(ui: &Ui, row: &Row, max_width: f32) -> TextSplit {
+    let key = TextKey::current(ui);
+    let cached = row.measures.lock_safe().split;
+    if let Some((_, _, split)) = cached.filter(|(k, w, _)| *k == key && *w == max_width) {
+        return split;
+    }
+    let split = compute_split(ui, row, max_width);
+    row.measures.lock_safe().split = Some((key, max_width, split));
+    split
+}
+
+fn compute_split(ui: &Ui, row: &Row, max_width: f32) -> TextSplit {
+    if let Some(second) = &row.second_line {
+        return TextSplit {
+            wrap: None,
+            long_text: row.hidden_lines == 0
+                && (row.has_more
+                    || title_width(ui, row) > max_width
+                    || natural_width(ui, second, SECOND_SIZE) > max_width),
+        };
+    }
+    if !has_second_line(ui, row, max_width) {
+        return TextSplit {
+            wrap: None,
+            long_text: false,
+        };
+    }
+    let first = line_prefix(ui, &row.title, TITLE_SIZE, max_width);
+    let rest = &row.title[first.consumed..];
+    let long_text = row.has_more || natural_width(ui, rest, SECOND_SIZE) > max_width;
+    let first = if long_text {
+        let pill = pill_label(ui, t!("row.long_text"), Color32::PLACEHOLDER, max_width);
+        line_prefix(
+            ui,
+            &row.title,
+            TITLE_SIZE,
+            width_beside_pill(max_width, &pill),
+        )
+    } else {
+        first
+    };
+    TextSplit {
+        wrap: Some(first),
+        long_text,
+    }
+}
+
+struct TextLayout {
+    first: Arc<egui::Galley>,
+    second: Option<Arc<egui::Galley>>,
+    pill: Option<Arc<egui::Galley>>,
+}
+
+fn layout_text(ui: &Ui, row: &Row, max_width: f32, p: &Palette) -> TextLayout {
+    let split = text_split(ui, row, max_width);
+    let pill = if row.hidden_lines > 0 {
+        Some(more_lines_text(row.hidden_lines, crate::i18n::current()))
+    } else {
+        split.long_text.then(|| t!("row.long_text").to_string())
+    }
+    .map(|text| pill_label(ui, &text, p.accent_text, max_width));
+    let (first, second) = if let Some(cut) = split.wrap {
+        (
+            unbroken_line(ui, &row.title[..cut.shown], TITLE_SIZE, p.text),
+            Some(&row.title[cut.consumed..]),
+        )
+    } else {
+        let width = pill
+            .as_ref()
+            .map_or(max_width, |pill| width_beside_pill(max_width, pill));
+        (
+            single_line(ui, &row.title, TITLE_SIZE, p.text, width),
+            row.second_line.as_deref(),
+        )
+    };
+    TextLayout {
+        first,
+        second: second.map(|text| single_line(ui, text, SECOND_SIZE, p.text_muted, max_width)),
+        pill,
+    }
+}
+
+fn more_lines_text(n: usize, lang: crate::i18n::Lang) -> String {
+    let template = crate::i18n::tr_in(lang, more_lines_key(n, lang));
+    crate::i18n::fill(template, &[("n", &n as &dyn std::fmt::Display)])
+}
+
+fn more_lines_key(n: usize, lang: crate::i18n::Lang) -> &'static str {
+    if n == 1 {
+        "row.more_line"
+    } else if lang != crate::i18n::Lang::Ar {
+        "row.more_lines"
+    } else if n == 2 {
+        "row.more_two_lines"
+    } else if (3..=10).contains(&(n % 100)) {
+        "row.more_lines"
+    } else if (11..=99).contains(&(n % 100)) {
+        "row.more_many_lines"
+    } else {
+        "row.more_other_lines"
     }
 }
 
 /// Ligne affichée pour un élément (aperçu, icône, statistiques, détails).
 pub(super) fn build_row(i: usize, it: &history::Item) -> Row {
     let stats = it.stats();
+    let text = it.text.trim();
+    let mut physical_lines = text.lines().enumerate();
+    let first_line = physical_lines
+        .next()
+        .map(|(_, line)| line.trim())
+        .unwrap_or("");
+    let second = physical_lines.find(|(_, line)| !line.trim().is_empty());
+    let (second_line, hidden_lines) = second.map_or((None, 0), |(index, line)| {
+        (
+            Some(history::preview(line, PREVIEW_CHARS)),
+            stats.lines.saturating_sub(index + 1),
+        )
+    });
+    let exceeds = |line: &str, max: usize| line.chars().nth(max).is_some();
+    let (text_title, has_more) = if stats.lines == 1 {
+        let title: String = first_line.chars().take(LONG_LINE_CHARS).collect();
+        (title, exceeds(first_line, LONG_LINE_CHARS))
+    } else {
+        (
+            history::preview(&it.text, PREVIEW_CHARS),
+            exceeds(first_line, PREVIEW_CHARS)
+                || second.is_some_and(|(_, line)| exceeds(line.trim(), PREVIEW_CHARS)),
+        )
+    };
     let mut row = Row {
         index: i,
         title: if it.sensitive {
             "••••••••••••".to_string()
         } else {
-            history::preview(&it.text, PREVIEW_CHARS)
+            text_title
         },
+        second_line: (!it.sensitive && it.kind == ItemKind::Text)
+            .then_some(second_line)
+            .flatten(),
+        hidden_lines: if !it.sensitive && it.kind == ItemKind::Text {
+            hidden_lines
+        } else {
+            0
+        },
+        has_more: !it.sensitive && it.kind == ItemKind::Text && has_more,
         kind: if it.sensitive {
             Kind::Secret
         } else {
@@ -405,12 +662,16 @@ pub(super) fn build_row(i: usize, it: &history::Item) -> Row {
         item_kind: it.kind,
         thumb: None,
         detail: String::new(),
+        measures: Arc::default(),
     };
     match it.kind {
         ItemKind::Text => {}
         ItemKind::Image => {
             row.kind = Kind::Image;
             row.title = t!("row.image").into();
+            row.second_line = None;
+            row.hidden_lines = 0;
+            row.has_more = false;
             row.thumb = Some(it.text.clone());
             row.detail = media::display_meta(&it.meta);
         }
@@ -433,6 +694,9 @@ pub(super) fn build_row(i: usize, it: &history::Item) -> Row {
             } else {
                 Kind::File
             };
+            row.second_line = None;
+            row.hidden_lines = 0;
+            row.has_more = false;
             let parent: String = paths
                 .first()
                 .and_then(|p| p.parent())
@@ -546,7 +810,7 @@ fn meta_text(row: &Row, now: u64) -> String {
         );
     }
     let mut parts = vec![history::relative_time(row.copied_at, now)];
-    if row.lines > 1 {
+    if row.lines > 1 && row.hidden_lines == 0 {
         parts.push(t!("row.lines", n = row.lines));
     }
     parts.push(if row.chars < 1000 {
@@ -582,6 +846,281 @@ mod tests {
 
     fn text_row(text: &str) -> Row {
         build_row(0, &Item::text(text, 0, false))
+    }
+
+    fn layout_summary(row: &Row, max_width: f32) -> (String, Option<String>, Option<String>) {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::current());
+        let mut summary = None;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let p = crate::theme::palette_ctx(ui.ctx());
+                let layout = layout_text(ui, row, max_width, &p);
+                summary = Some((
+                    layout.first.text().to_string(),
+                    layout.second.map(|g| g.text().to_string()),
+                    layout.pill.map(|g| g.text().to_string()),
+                ));
+            });
+            output.textures_delta.clear();
+        }
+        summary.unwrap()
+    }
+
+    #[test]
+    fn long_multiline_rows_show_the_next_non_empty_line_and_remaining_count() {
+        let first = text_row("Bonjour,\n\nPremier message\nsuite");
+        let second = text_row("Bonjour,\nDeuxième message\nsuite");
+        assert_eq!(first.title, second.title);
+        assert_eq!(first.second_line.as_deref(), Some("Premier message"));
+        assert_eq!(second.second_line.as_deref(), Some("Deuxième message"));
+        assert_eq!(first.hidden_lines, 1);
+        assert_eq!(second.hidden_lines, 1);
+        assert_eq!(layout_summary(&first, 280.0).2.as_deref(), Some("+1 ligne"));
+        assert!(!meta_text(&first, 0).contains("lignes"));
+    }
+
+    #[test]
+    fn exactly_two_lines_have_no_counter_but_keep_line_metadata() {
+        let row = text_row("première\nseconde");
+        assert_eq!(row.second_line.as_deref(), Some("seconde"));
+        assert_eq!(row.hidden_lines, 0);
+        assert!(layout_summary(&row, 280.0).2.is_none());
+        assert!(meta_text(&row, 0).contains("2 lignes"));
+    }
+
+    #[test]
+    fn one_long_line_continues_but_short_text_stays_compact() {
+        let long = text_row(
+            "La nouvelle version permet de ranger ses copies et de retrouver rapidement chaque élément dans son historique.",
+        );
+        let (_, second, pill) = layout_summary(&long, 90.0);
+        assert!(second.is_some());
+        assert_eq!(pill.as_deref(), Some("texte long"));
+
+        let short = text_row("texte court");
+        let (_, second, pill) = layout_summary(&short, 280.0);
+        assert!(second.is_none());
+        assert!(pill.is_none());
+    }
+
+    #[test]
+    fn sentence_filling_exactly_two_lines_is_not_marked_as_long() {
+        let (first, second) = (
+            "Une première moitié de phrase",
+            "puis la seconde moitié voici",
+        );
+        let row = text_row(&format!("{first} {second}"));
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::current());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let p = crate::theme::palette_ctx(ui.ctx());
+            let width = natural_width(ui, first, TITLE_SIZE);
+            assert!(natural_width(ui, &format!("phrase {second}"), SECOND_SIZE) > width);
+            let layout = layout_text(ui, &row, width, &p);
+            assert_eq!(layout.first.text(), first);
+            assert_eq!(layout.second.unwrap().text(), second);
+            assert!(layout.pill.is_none());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn multi_megabyte_text_keeps_only_bounded_row_previews() {
+        let text = "mot ".repeat(750_000);
+        let row = text_row(&text);
+        assert!(row.has_more);
+        assert_eq!(row.title.chars().count(), LONG_LINE_CHARS);
+        assert!(row.second_line.is_none());
+    }
+
+    #[test]
+    fn masked_password_never_gets_a_second_line_or_length_hint() {
+        let row = build_row(
+            0,
+            &Item::text("première ligne secrète\ndeuxième\nfin", 0, true),
+        );
+        assert_eq!(row.title, "••••••••••••");
+        assert!(row.second_line.is_none());
+        assert_eq!(row.hidden_lines, 0);
+        assert!(!row.has_more);
+        let (_, second, pill) = layout_summary(&row, 40.0);
+        assert!(second.is_none());
+        assert!(pill.is_none());
+    }
+
+    #[test]
+    fn counters_have_singular_plural_and_arabic_forms() {
+        use crate::i18n::Lang;
+        for (n, lang, expected) in [
+            (1, Lang::Fr, "+1 ligne"),
+            (2, Lang::Fr, "+2 lignes"),
+            (10, Lang::Fr, "+10 lignes"),
+            (1, Lang::Ar, "+1 سطر"),
+            (2, Lang::Ar, "+سطران"),
+            (3, Lang::Ar, "+3 أسطر"),
+            (10, Lang::Ar, "+10 أسطر"),
+            (11, Lang::Ar, "+11 سطرًا"),
+            (99, Lang::Ar, "+99 سطرًا"),
+            (100, Lang::Ar, "+100 سطر"),
+            (103, Lang::Ar, "+103 أسطر"),
+        ] {
+            assert_eq!(more_lines_text(n, lang), expected);
+        }
+    }
+
+    #[test]
+    fn cut_lines_without_hidden_lines_are_marked_as_long_text() {
+        let paragraph = "mot ".repeat(500);
+        let greeting = text_row(&format!("Bonjour,\n\n{paragraph}"));
+        let long_first = text_row(&format!("{paragraph}\nfin"));
+        for row in [&greeting, &long_first] {
+            for width in [212.0, 100_000.0] {
+                let (_, second, pill) = layout_summary(row, width);
+                assert!(second.is_some());
+                assert_eq!(pill.as_deref(), Some("texte long"), "{width}");
+            }
+        }
+        assert!(meta_text(&greeting, 0).contains("3 lignes"));
+
+        let more = text_row(&format!("Bonjour,\n{paragraph}\nfin"));
+        assert_eq!(layout_summary(&more, 212.0).2.as_deref(), Some("+1 ligne"));
+    }
+
+    #[test]
+    fn pill_does_not_cause_the_truncation_it_reports() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::current());
+        let row = text_row("Une première ligne de taille moyenne\nfin");
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let p = crate::theme::palette_ctx(ui.ctx());
+            let width = natural_width(ui, &row.title, TITLE_SIZE);
+            assert!(layout_text(ui, &row, width + 1.0, &p).pill.is_none());
+            assert!(layout_text(ui, &row, width - 1.0, &p).pill.is_some());
+            assert!(layout_text(ui, &row, width + 1.0, &p).pill.is_none());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn offscreen_rows_take_their_exact_height_without_being_split() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::current());
+        let hist = Mutex::new(History::default());
+        let paragraph = "mot ".repeat(60);
+        for (text, expected) in [
+            ("court", ROW_HEIGHT),
+            ("Bonjour,\nfin", LONG_ROW_HEIGHT),
+            (paragraph.as_str(), LONG_ROW_HEIGHT),
+        ] {
+            for offscreen in [true, false] {
+                let row = text_row(text);
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(540.0, 200.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if offscreen {
+                            ui.add_space(1_000.0);
+                        }
+                        let p = crate::theme::palette_ctx(ui.ctx());
+                        let top = ui.cursor().top();
+                        row_ui(ui, &row, None, false, false, 0, &hist, None, &p);
+                        assert!((ui.cursor().top() - top - expected).abs() < 0.1);
+                    },
+                );
+                output.textures_delta.clear();
+                assert_eq!(row.measures.lock_safe().split.is_none(), offscreen);
+            }
+        }
+    }
+
+    #[test]
+    fn pill_follows_the_first_line() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::current());
+        let hist = Mutex::new(History::default());
+        let row = text_row(&format!("Bonjour,\nsuite{}", "\nligne".repeat(10)));
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540.0, 200.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let p = crate::theme::palette_ctx(ui.ctx());
+                    row_ui(ui, &row, None, false, false, 0, &hist, None, &p);
+                },
+            );
+            output.textures_delta.clear();
+            shapes = output.shapes;
+        }
+        let text_rect = |wanted: &str| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == wanted => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let title = text_rect("Bonjour,");
+        let label = text_rect("+10 lignes");
+        let pill = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.contains_rect(label) && r.rect.height() < 20.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!((pill.left() - title.right() - 8.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn pill_is_mirrored_for_right_to_left_languages() {
+        let bounds = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(500.0, 74.0));
+        let start = egui::pos2(54.0, 10.0);
+        let ltr = pill_rect(Mirror::new(bounds, false), start, 100.0, 60.0);
+        assert_eq!((ltr.left(), ltr.right()), (162.0, 236.0));
+        let rtl = pill_rect(Mirror::new(bounds, true), start, 100.0, 60.0);
+        assert_eq!((rtl.left(), rtl.right()), (264.0, 338.0));
+    }
+
+    #[test]
+    fn very_narrow_long_text_layout_remains_bounded() {
+        let row = text_row(
+            &"un paragraphe vraiment très long qui doit tenir dans une fenêtre étroite ".repeat(3),
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, crate::i18n::Lang::Fr);
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let p = crate::theme::palette_ctx(ui.ctx());
+                // Fenêtre minimale (380) : 168 points sont réservés à l'icône,
+                // aux marges et aux actions.
+                let layout = layout_text(ui, &row, 212.0, &p);
+                assert!(layout.first.size().x <= 212.1);
+                assert!(layout.second.as_ref().is_some_and(|g| g.size().x <= 212.1));
+                let pill = layout.pill.unwrap();
+                let shown = layout.first.size().x + PILL_GAP + pill.size().x + PILL_PADDING;
+                assert!(shown <= 212.1, "pastille dans la colonne du texte");
+                assert_eq!(row_height(&row, layout.second.is_some()), LONG_ROW_HEIGHT);
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -666,10 +1205,7 @@ mod tests {
         let now = 10_000;
         let mut row = text_row("une\ndeux\ntrois");
         row.copied_at = now - 120;
-        assert_eq!(
-            meta_text(&row, now),
-            "il y a 2 min  ·  3 lignes  ·  14 car."
-        );
+        assert_eq!(meta_text(&row, now), "il y a 2 min  ·  14 car.");
         let long = text_row(&"x".repeat(2_500));
         assert_eq!(meta_text(&long, 0), "à l'instant  ·  2,5 k car.");
         let mut secret = build_row(0, &Item::text("secret", now, true));

@@ -14,6 +14,8 @@ pub struct Palette {
     pub text_muted: Color32,
     pub text_faint: Color32,
     pub accent: Color32,
+    /// Variante de l'accent lisible sur `accent_soft` (contraste WCAG ≥ 4,5:1).
+    pub accent_text: Color32,
     pub accent_soft: Color32,
     pub danger: Color32,
     pub success: Color32,
@@ -28,6 +30,7 @@ pub const DARK: Palette = Palette {
     text_muted: Color32::from_rgb(0x9A, 0x9A, 0xA6),
     text_faint: Color32::from_rgb(0x6B, 0x6B, 0x76),
     accent: Color32::from_rgb(0x8B, 0x7C, 0xF6),
+    accent_text: Color32::from_rgb(0xA9, 0x9D, 0xFA),
     accent_soft: Color32::from_rgb(0x2E, 0x2A, 0x4A),
     danger: Color32::from_rgb(0xF2, 0x6D, 0x6D),
     success: Color32::from_rgb(0x4A, 0xD6, 0x8F),
@@ -42,6 +45,7 @@ pub const LIGHT: Palette = Palette {
     text_muted: Color32::from_rgb(0x6B, 0x6B, 0x76),
     text_faint: Color32::from_rgb(0x9A, 0x9A, 0xA6),
     accent: Color32::from_rgb(0x6D, 0x5B, 0xF0),
+    accent_text: Color32::from_rgb(0x5B, 0x49, 0xE0),
     accent_soft: Color32::from_rgb(0xEC, 0xE9, 0xFE),
     danger: Color32::from_rgb(0xD9, 0x3F, 0x3F),
     success: Color32::from_rgb(0x1F, 0xA8, 0x63),
@@ -282,6 +286,30 @@ pub(crate) fn font_full_name(data: &[u8], index: u32) -> Option<String> {
 mod tests {
     use super::*;
     use crate::i18n::Lang;
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |c: Color32| {
+            let channel = |x: u8| {
+                let x = f32::from(x) / 255.0;
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn accent_text_is_readable_on_long_text_pills() {
+        for palette in [LIGHT, DARK] {
+            assert!(contrast(palette.accent_text, palette.accent_soft) >= 4.5);
+            assert!(contrast(palette.accent_text, palette.surface) >= 4.5);
+        }
+    }
 
     /// Sur un Mac : la police choisie pour chaque langue est bien celle de la région.
     #[test]
