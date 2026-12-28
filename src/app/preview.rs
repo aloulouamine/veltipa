@@ -531,6 +531,37 @@ mod tests {
                 .is_some_and(|panel| panel.iter().any(|t| t == text))
         }
 
+        /// Chaque touche du pied de page tient sur une ligne, dans la fenêtre, avec son
+        /// rôle juste après elle.
+        fn assert_shortcuts_are_readable(&self, lang: i18n::Lang) {
+            let inside = 14.0..=self.size.x - 14.0;
+            let one_line = |r: &Rect| {
+                r.height() < 24.0 && inside.contains(&r.left()) && inside.contains(&r.right())
+            };
+            for (key, label) in [
+                ("⌘⇧Z", "keys.open"),
+                ("↑↓", "keys.navigate"),
+                ("←→", "tabs.navigate"),
+                ("⌘Y", "keys.preview"),
+                ("⌘⌫", "keys.delete"),
+                ("esc", "keys.close"),
+            ] {
+                let context = format!("{} {} : {key}", lang.code(), self.size.x);
+                let cap = self.rect_of(key).expect(&context);
+                assert!(one_line(&cap), "{context} {cap:?}");
+                let label = i18n::tr_in(lang, label);
+                let followed = self.texts.iter().any(|(text, r)| {
+                    let beside = if lang.is_rtl() {
+                        r.left() < cap.left() && r.right() > cap.left() - 13.0
+                    } else {
+                        text == label && r.right() > cap.right() && r.left() < cap.right() + 13.0
+                    };
+                    beside && one_line(r) && (r.center().y - cap.center().y).abs() < 6.0
+                });
+                assert!(followed, "{context} séparée de « {label} »");
+            }
+        }
+
         fn all_text(&self) -> String {
             self.texts.iter().map(|(t, _)| t.as_str()).collect()
         }
@@ -844,7 +875,9 @@ mod tests {
         for lang in i18n::ALL {
             i18n::set(lang);
             let text = long("texte");
+            Screen::new(NORMAL, &[item(&text)]).assert_shortcuts_are_readable(lang);
             let mut screen = Screen::new(SMALLEST, &[item(&text)]);
+            screen.assert_shortcuts_are_readable(lang);
             for open in [false, true] {
                 if open {
                     screen.toggle();

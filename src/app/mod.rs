@@ -27,7 +27,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use widgets::{
-    column, empty_state, ghost_button, hstack, hwrap, kbd, paragraph, toggle, trailing, wt,
+    column, empty_state, ghost_button, hstack, hwrap, paragraph, shortcut, toggle, trailing, wt,
 };
 
 const SETTINGS_POPUP: &str = "settings_popup";
@@ -891,8 +891,7 @@ impl CopyApp {
             ];
             let shown = if preview { &while_reading[..] } else { &all };
             for &(key, label) in shown {
-                kbd(ui, key, p);
-                ui.label(wt(label, 11.5, p.text_faint));
+                shortcut(ui, key, label, p);
                 ui.add_space(6.0);
             }
         });

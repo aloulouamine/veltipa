@@ -442,16 +442,34 @@ pub(super) fn ghost_button(ui: &mut Ui, text: &str, color: Color32, p: &Palette)
     )
 }
 
-/// Petite touche de clavier stylisée.
-pub(super) fn kbd(ui: &mut Ui, key: &str, p: &Palette) {
-    Frame::NONE
+/// Petite touche de clavier stylisée, suivie de son rôle. Les deux restent ensemble :
+/// s'ils ne tiennent pas au bout de la ligne (`hwrap`), ils passent à la suivante.
+pub(super) fn shortcut(ui: &mut Ui, key: &str, label: &str, p: &Palette) {
+    const KEY_SIZE: f32 = 11.0;
+    const LABEL_SIZE: f32 = 11.5;
+    let cap = Frame::NONE
         .fill(p.surface)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(4.0)
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(wt(key, 11.0, p.text_muted));
-        });
+        .inner_margin(Margin::symmetric(5, 1));
+    let text_width = |text, size| {
+        unbroken_line(ui, text, size, Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    // Un point de marge pour les arrondis.
+    let width = text_width(key, KEY_SIZE)
+        + cap.total_margin().sum().x
+        + ui.spacing().item_spacing.x
+        + text_width(label, LABEL_SIZE)
+        + 1.0;
+    if width > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
+    cap.show(ui, |ui| {
+        ui.label(wt(key, KEY_SIZE, p.text_muted));
+    });
+    ui.label(wt(label, LABEL_SIZE, p.text_faint));
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
