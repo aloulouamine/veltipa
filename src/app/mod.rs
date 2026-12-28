@@ -10,6 +10,7 @@ mod settings_panel;
 mod tabs;
 mod widgets;
 
+pub(crate) use row::Measures;
 pub(crate) use widgets::RTL_FAMILY;
 
 use crate::history::{self, History};

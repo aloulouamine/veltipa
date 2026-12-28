@@ -65,7 +65,7 @@ pub struct Item {
     #[serde(default)]
     pub meta: String,
     /// Valeurs dérivées du texte, calculées au premier besoin puis gardées
-    /// (jamais enregistrées). À vider si `text`, `kind` ou `meta` change.
+    /// (jamais enregistrées). À vider si `text`, `kind`, `meta` ou `sensitive` change.
     #[serde(skip)]
     pub cache: ItemCache,
 }
@@ -84,6 +84,9 @@ pub struct TextStats {
 pub struct ItemCache {
     search: OnceCell<String>,
     stats: OnceCell<TextStats>,
+    /// Mesures à l'écran, partagées avec les lignes de la liste : un élément inchangé
+    /// n'est pas mesuré de nouveau quand l'historique change.
+    measures: OnceCell<Arc<Mutex<crate::app::Measures>>>,
     /// In-memory identity, preserved by snapshots and image descriptions, renewed by
     /// every other mutation.
     identity: Arc<()>,
@@ -152,6 +155,11 @@ impl Item {
                 single_word: !t.contains(char::is_whitespace),
             }
         })
+    }
+
+    /// Mesures à l'écran de cet élément (voir `ItemCache`).
+    pub fn measures(&self) -> Arc<Mutex<crate::app::Measures>> {
+        self.cache.measures.get_or_init(Arc::default).clone()
     }
 
     /// Chemins d'un élément « fichiers ».
