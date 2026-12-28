@@ -85,7 +85,7 @@ Pour essayer sans empaqueter : `cargo run --locked --release`.
 | **← / →** | Changer d'onglet, même pendant une recherche (sans boucler ; sens inversé en arabe) |
 | **⌥← / ⌥→**, **⌘← / ⌘→** | Déplacer le curseur dans la recherche |
 | **Entrée** ou clic | Coller l'élément dans l'app d'origine |
-| **⌘Y** | Ouvrir ou fermer sous la liste le texte complet de l'élément sélectionné ; il suit la sélection, et un mot de passe y reste masqué |
+| **⌘Y** | Ouvrir ou fermer sous la liste le texte complet de l'élément sélectionné (ou l'aperçu d'une image) ; il suit la sélection, et un mot de passe y reste masqué |
 | **Page préc. / Page suiv.** (**fn↑ / fn↓**) | Faire défiler le texte complet |
 | **⌘⌫** | Supprimer l'élément sélectionné ; dans un onglet épinglé, une recherche non vide est seulement effacée, et garder les touches enfoncées ne supprime rien de plus |
 | **⌘L** | Marquer ou démarquer un élément comme mot de passe (dans un onglet épinglé, seul un texte peut être marqué) |
